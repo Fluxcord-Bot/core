@@ -1,4 +1,5 @@
 import { WebSocketServer, WebSocket } from "ws";
+import http from "node:http";
 import { log } from "./Logger.js";
 import Config from "./ConfigHandler.js";
 const PORT = Config.RunnerWsPort;
@@ -44,7 +45,7 @@ const server = http.createServer((req, res) => {
   res.end(text);
 });
 
-const wss = new WebSocketServer({ port: PORT });
+const wss = new WebSocketServer({ server, port: PORT });
 wss.on("listening", () => {
   log("VOICE", `Runner server listening on :${PORT}`);
 });
