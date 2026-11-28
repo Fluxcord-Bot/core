@@ -41,7 +41,7 @@ Fluxcord Support:   https://fluxer.gg/jbcrn
                     https://fluxfur.com/invite/fluxcord
                     https://discord.gg/jbcrn`;
 const server = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end(text);
 });
 
