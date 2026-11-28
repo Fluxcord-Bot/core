@@ -45,8 +45,8 @@ const server = http.createServer((req, res) => {
   res.end(text);
 });
 
-const wss = new WebSocketServer({ server, port: PORT });
-wss.on("listening", () => {
+const wss = new WebSocketServer({ server });
+server.listen(PORT, () => {
   log("VOICE", `Runner server listening on :${PORT}`);
 });
 wss.on("connection", (ws, req) => {
