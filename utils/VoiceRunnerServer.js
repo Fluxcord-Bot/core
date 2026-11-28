@@ -4,6 +4,8 @@ import Config from "./ConfigHandler.js";
 const PORT = Config.RunnerWsPort;
 const SECRET = Config.RunnerSecret;
 const runnerAvailableListeners = new Set();
+import Package from "../package.json" with { type: "json" };
+import getCommitHash from "../utils/GetCommitHash.js";
 const runners = new Map();
 const channelRunner = new Map();
 const handlers = new Map();
@@ -15,6 +17,33 @@ function runnerLoad(ws) {
   }
   return n;
 }
+function gap(left, right, width) {
+  const spaces = Math.max(width - left.length - right.length, 0);
+  return left + " ".repeat(spaces) + right;
+}
+const text = `███████╗██╗     ██╗   ██╗██╗  ██╗ ██████╗ ██████╗ ██████╗ ██████╗
+██╔════╝██║     ██║   ██║╚██╗██╔╝██╔════╝██╔═══██╗██╔══██╗██╔══██╗
+█████╗  ██║     ██║   ██║ ╚███╔╝ ██║     ██║   ██║██████╔╝██║  ██║
+██╔══╝  ██║     ██║   ██║ ██╔██╗ ██║     ██║   ██║██╔══██╗██║  ██║
+██║     ███████╗╚██████╔╝██╔╝ ██╗╚██████╗╚██████╔╝██║  ██║██████╔╝
+╚═╝     ╚══════╝ ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═════╝
+${gap("Voice Runner WS Server", `Version ${Package.version}+${getCommitHash()}`, 65)}
+
+This is Fluxcord's voice runner WebSocket server. Voice runners
+connect here to receive jobs that bridge voice channels between
+Discord and Fluxer.
+
+You should not be here. There is nothing here to query.
+
+Self-host Fluxcord: https://fluxcord.jbcrn.dev/self-hosting
+Fluxcord Support:   https://fluxer.gg/jbcrn
+                    https://fluxfur.com/invite/fluxcord
+                    https://discord.gg/jbcrn`;
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end(text);
+});
+
 const wss = new WebSocketServer({ port: PORT });
 wss.on("listening", () => {
   log("VOICE", `Runner server listening on :${PORT}`);
