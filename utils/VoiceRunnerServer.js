@@ -39,7 +39,7 @@ You should not be here. There is nothing here to query.
 Self-host Fluxcord: https://fluxcord.jbcrn.dev/self-hosting
 Fluxcord Support:   https://fluxer.gg/jbcrn
                     https://fluxfur.com/invite/fluxcord
-                    https://discord.gg/jbcrn`;
+                    https://discord.jbcrn.dev`;
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end(text);
