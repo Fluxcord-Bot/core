@@ -122,31 +122,22 @@ export function onRunnerAvailable(listener) {
     runnerAvailableListeners.delete(listener);
   };
 }
+let selectionCursor = 0;
+
 function selectRunner(livekitUrl, exclude) {
-  const url = String(livekitUrl ?? "").toLowerCase();
-  let best = null;
-  let bestLoad = Infinity;
+  const candidates = [];
   for (const [ws, meta] of runners) {
     if (ws.readyState !== WebSocket.OPEN) continue;
     if (exclude && ws === exclude) continue;
-    if (!meta.region || !url.includes(String(meta.region).toLowerCase())) continue;
-    const load = runnerLoad(ws);
-    if (load < bestLoad) {
-      best = ws;
-      bestLoad = load;
-    }
+    candidates.push({ ws, meta, load: runnerLoad(ws) });
   }
-  if (best) return best;
-  for (const [ws] of runners) {
-    if (ws.readyState !== WebSocket.OPEN) continue;
-    if (exclude && ws === exclude) continue;
-    const load = runnerLoad(ws);
-    if (load < bestLoad) {
-      best = ws;
-      bestLoad = load;
-    }
-  }
-  return best;
+  if (candidates.length === 0) return null;
+
+  const minLoad = Math.min(...candidates.map(c => c.load));
+  const tied = candidates.filter(c => c.load === minLoad);
+  const chosen = tied[selectionCursor % tied.length];
+  selectionCursor = (selectionCursor + 1) % tied.length;
+  return chosen.ws;
 }
 export function spawnBridge(channelId, livekitUrl, env, callbacks) {
   const runner = selectRunner(livekitUrl, null);
@@ -158,6 +149,7 @@ export function spawnBridge(channelId, livekitUrl, env, callbacks) {
   channelRunner.set(channelId, runner);
   pendingSpawns.set(channelId, { livekitUrl, env });
   runner.send(JSON.stringify({ type: "spawn", channelId, env }));
+  log("VOICE", `Assigning ${channelId} to runner region=${runners.get(runner)?.region || "any"} load=${runnerLoad(runner)}`);
   return true;
 }
 export function killBridge(channelId) {
