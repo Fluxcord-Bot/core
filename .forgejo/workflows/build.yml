@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runs-on: rotfront-node
+            runs-on: dutch
           - arch: arm64
             runs-on: debian
     runs-on: ${{ matrix.runs-on }}
