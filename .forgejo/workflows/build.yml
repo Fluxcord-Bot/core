@@ -108,7 +108,7 @@ jobs:
   merge:
     if: github.ref == 'refs/heads/main'
     needs: build
-    runs-on: rotfront-node
+    runs-on: dutch
     steps:
       - name: Install Docker CLI
         run: apt-get update && apt-get install -y docker.io
