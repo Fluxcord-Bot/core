@@ -52,28 +52,60 @@ function releasePendingMirror(claim) {
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const MAX_POST_ATTACHMENT_SIZE = 24999900;
+const STARTER_FETCH_ATTEMPTS = 8;
+const STARTER_FETCH_DELAY_MS = 400;
 
 async function fetchStarterWithRetry(fetchFn) {
   let message = null;
-  for (let attempt = 0; attempt < 4 && !message; attempt++) {
+  for (let attempt = 0; attempt < STARTER_FETCH_ATTEMPTS && !message; attempt++) {
     try {
       message = await fetchFn();
     } catch {
-      if (attempt < 3) await delay(400);
     }
+    if (!message && attempt < STARTER_FETCH_ATTEMPTS - 1) await delay(STARTER_FETCH_DELAY_MS);
   }
   return message;
 }
 
+/**
+ * @param {any} message
+ */
+function headAttachments(message) {
+  const attachments = message?.attachments;
+  if (!attachments) return [];
+  return typeof attachments.values === "function" ? [...attachments.values()] : [...attachments];
+}
+
+function attachmentName(attachment) {
+  return attachment.filename ?? attachment.name ?? "attachment";
+}
+
+function attachmentUrls(attachment) {
+  return [...new Set([attachment.url, attachment.proxyUrl, attachment.proxyURL, attachment.proxy_url].filter(Boolean))];
+}
+
+function attachmentLink(attachment) {
+  const url = attachmentUrls(attachment)[0];
+  const name = attachmentName(attachment);
+  return url ? `[${name}](<${url}>)` : name;
+}
+
 async function downloadPostAttachment(url) {
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    return Buffer.from(await res.arrayBuffer());
-  } catch (e) {
-    log("FLUXER", `Failed to download bridged post attachment ${url}`, e);
-    return null;
+  if (!url) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      return Buffer.from(await res.arrayBuffer());
+    } catch (e) {
+      if (attempt === 1) {
+        log("FLUXER", `Failed to download bridged post attachment ${url}`, e);
+        return null;
+      }
+      await delay(250);
+    }
   }
+  return null;
 }
 
 /**
@@ -543,19 +575,27 @@ async function mirrorFluxerThreadToFluxer(thread, parentEndpoint, targetParentEn
       headAuthorId = dstClient.user?.id ?? headAuthorId;
     } else {
       const overSized = [];
-      for (const a of headMessage.attachments ?? []) {
+      const unforwardable = [];
+      for (const a of headAttachments(headMessage)) {
+        const url = attachmentUrls(a)[0];
         if ((a.size ?? 0) >= MAX_POST_ATTACHMENT_SIZE) {
-          overSized.push(`[${a.filename}](<${a.url ?? a.proxyUrl}>)`);
+          overSized.push(attachmentLink(a));
+          continue;
+        }
+        if (!url) {
+          unforwardable.push(attachmentLink(a));
           continue;
         }
         headFiles.push({
-          name: a.filename,
-          url: a.url ?? a.proxyUrl,
+          name: attachmentName(a),
+          url,
           flags: isFluxerSpoilerAttachment(a) ? SPOILER_ATTACHMENT_FLAG : undefined,
-          description: a.description,
+          description: a.description ?? undefined,
         });
       }
       if (overSized.length > 0) headContent += `-# has attachments over 25mb: ${overSized.join(" ")}`;
+      if (unforwardable.length > 0)
+        headContent += (headContent ? "\n" : "") + `-# could not forward attachments: ${unforwardable.join(" ")}`;
       headEmbeds = (headMessage.embeds ?? []).filter(x => !isPlatformPreviewEmbed(x, headMessage.content ?? ""));
       if (headMessage.content) headContent += (headContent ? "\n" : "") + sanitizePings(headMessage.content);
       if (headMessage.author) {
@@ -1343,16 +1383,26 @@ async function mirrorFluxerThreadToDiscord(thread, parentEndpoint, discordParent
         } else {
           const files = [];
           const overSized = [];
-          for (const a of headMessage.attachments ?? []) {
-            const data = await downloadPostAttachment(a.proxy_url ?? a.proxyUrl ?? a.url);
-            if ((a.size ?? 0) >= 19999000 || !data) {
-              overSized.push(`[${a.filename}](<${a.url}>)`);
+          const downloadFailed = [];
+          for (const a of headAttachments(headMessage)) {
+            const name = attachmentName(a);
+            if ((a.size ?? 0) >= MAX_POST_ATTACHMENT_SIZE) {
+              overSized.push(attachmentLink(a));
+              continue;
+            }
+            let data = null;
+            for (const url of attachmentUrls(a)) {
+              data = await downloadPostAttachment(url);
+              if (data) break;
+            }
+            if (!data) {
+              downloadFailed.push(attachmentLink(a));
               continue;
             }
             files.push({
               attachment: data,
-              name: toDiscordSpoilerFilename(a.filename, isFluxerSpoilerAttachment(a)),
-              description: a.description,
+              name: toDiscordSpoilerFilename(name, isFluxerSpoilerAttachment(a)),
+              description: a.description ?? undefined,
             });
           }
           const embeds = await fluxerEmbedToDiscord(headMessage, discordClient);
@@ -1362,7 +1412,10 @@ async function mirrorFluxerThreadToDiscord(thread, parentEndpoint, discordParent
             headEmbeds = embeds;
           }
           if (overSized.length > 0) {
-            headContent += (headContent ? "\n" : "") + `-# has attachments over 20mb: ${overSized.join(" ")}`;
+            headContent += (headContent ? "\n" : "") + `-# has attachments over 25mb: ${overSized.join(" ")}`;
+          }
+          if (downloadFailed.length > 0) {
+            headContent += (headContent ? "\n" : "") + `-# could not forward attachments: ${downloadFailed.join(" ")}`;
           }
           headInlined = Boolean(headContent || headFiles.length > 0 || headEmbeds.length > 0);
           if (headMessage.author) {
@@ -1382,18 +1435,40 @@ async function mirrorFluxerThreadToDiscord(thread, parentEndpoint, discordParent
       const headGone = !headContent && headFiles.length === 0 && headEmbeds.length === 0;
       if (headGone) headContent = "-# Deleted message";
       const webhook = await discordClient.fetchWebhook(discordParentEndpoint.webhookId, discordParentEndpoint.webhookToken);
-      const created = await webhook.send({
+      let headAttachmentUploads = null;
+      if (headInlined && headFiles.length > 0) {
+        headAttachmentUploads = await cloudUploadAttachments(discordClient, discordParentEndpoint.channelId, headFiles).catch(
+          e => {
+            log("DISCORD", "Failed to upload bridged post attachments, sending them inline", e);
+            return null;
+          }
+        );
+      }
+      const headPayload = {
         content: headContent,
         ...(headGone ? { username: "Deleted message" } : headUsername ? { username: headUsername } : {}),
         ...(headAvatarUrl && !headGone ? { avatarURL: headAvatarUrl } : {}),
-        ...(headInlined && headFiles.length > 0
-          ? { attachments: await cloudUploadAttachments(discordClient, discordParentEndpoint.channelId, headFiles) }
-          : {}),
         ...(headInlined && headEmbeds.length > 0 ? { embeds: headEmbeds } : {}),
         threadName: thread.name.slice(0, 100),
         ...(webhookTags.length > 0 ? { appliedTags: webhookTags } : {}),
         allowedMentions: { parse: [] },
-      });
+      };
+      const attachmentPayload =
+        headInlined && headFiles.length > 0
+          ? headAttachmentUploads?.length
+            ? { attachments: headAttachmentUploads }
+            : { files: headFiles }
+          : {};
+      let created;
+      try {
+        created = await webhook.send({ ...headPayload, ...attachmentPayload });
+      } catch (e) {
+        // Cloud attachment slots are tied to a channel; a freshly created forum
+        // thread can still reject them. Fall back to a plain multipart upload.
+        if (!headAttachmentUploads?.length) throw e;
+        log("DISCORD", "Discord rejected cloud attachments for bridged post, retrying with inline files", e);
+        created = await webhook.send({ ...headPayload, files: headFiles });
+      }
       if (headGone && created.channelId) {
         try {
           await webhook.deleteMessage(created.channelId, created.channelId);
