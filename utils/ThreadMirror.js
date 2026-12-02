@@ -204,6 +204,7 @@ const inFlightSelfCreates = new Map();
 
 const SELF_CREATE_GRACE_MS = 3000;
 
+// Here Fluxcord remembers the thread IDs it creates itself so the resulting channel create events aren't mirrored back as new threads.
 function markSelfCreate(key, promise) {
   inFlightSelfCreates.set(key, promise);
   const cleanup = () =>

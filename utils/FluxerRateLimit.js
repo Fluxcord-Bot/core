@@ -31,6 +31,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const GLOBAL_KEY = "__global__";
 
+// Active rate-limit holds get written to `fluxer-ratelimit.json` and survive restarts via that file.
 function loadPersistedHolds() {
   try {
     if (!existsSync(STATE_FILE)) return;
@@ -148,6 +149,7 @@ export function isFluxerRateLimited(key = "message") {
   return now < (queues.get(key)?.nextAt ?? 0) || now < (queues.get(GLOBAL_KEY)?.nextAt ?? 0);
 }
 
+// Classifies a failure (like IP-ban), then escalates global limits and constant strikes to the `__global__` queue, and caps every hold at one hour.
 export function noteFluxerRateLimit(error, key = "message") {
   const rateLimited = isFluxerRateLimitError(error);
   const ipBanned = !rateLimited && isFluxerIpBanError(error);
