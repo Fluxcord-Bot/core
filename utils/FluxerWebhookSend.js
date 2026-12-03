@@ -22,6 +22,15 @@ function toAttachmentPayload(file, id) {
 }
 
 /**
+ * @param {any} error
+ */
+function isUploadedAttachmentMissing(error) {
+  if (error?.code !== "INVALID_FORM_BODY") return false;
+  const errors = error.errors ?? error.rawBody?.errors;
+  return Array.isArray(errors) && errors.some(e => e?.code === "UPLOADED_ATTACHMENT_NOT_FOUND");
+}
+
+/**
  * @param {string} webhookId
  * @param {string} webhookToken
  * @param {import("@fluxerjs/core").Client} fluxerClient
@@ -81,9 +90,9 @@ export async function sendFluxerWebhook(webhookId, webhookToken, fluxerClient, p
           contentType: e.contentType ?? "application/octet-stream",
         }))
       );
-      const slots = new Map(uploaded.map(u => [u.id, u]));
+      const slots = new Map(uploaded.map(u => [String(u.id), u]));
       cloudAttachments = resolvedFiles.map((e, i) => {
-        const slot = slots.get(i);
+        const slot = slots.get(String(i));
         if (!slot) throw new Error(`Fluxer returned no upload slot for ${e.file.name}`);
         return { ...toAttachmentPayload(e.file, i), ...slot };
       });
@@ -92,17 +101,36 @@ export async function sendFluxerWebhook(webhookId, webhookToken, fluxerClient, p
     }
   }
 
-  jsonPayload.attachments = cloudAttachments ?? resolvedFiles.map((e, i) => toAttachmentPayload(e.file, i));
+  const inlineAttachments = () => resolvedFiles.map((e, i) => toAttachmentPayload(e.file, i));
+  const inlineFiles = () => resolvedFiles.map(e => ({ name: e.file.name, filename: e.file.name, data: e.data }));
 
-  return await withFluxerRateLimit(
-    () =>
-      fluxerClient.rest.post(path, {
-        body: jsonPayload,
-        ...(cloudAttachments ? {} : { files: resolvedFiles.map(e => ({ name: e.file.name, filename: e.file.name, data: e.data })) }),
-        auth: false,
-      }),
-    `webhook:${webhookId}`
-  );
+  /**
+   * @param {object[]} attachments
+   * @param {boolean} withFiles
+   */
+  const post = (attachments, withFiles) =>
+    withFluxerRateLimit(
+      () =>
+        fluxerClient.rest.post(path, {
+          body: { ...jsonPayload, attachments },
+          ...(withFiles ? { files: inlineFiles() } : {}),
+          auth: false,
+        }),
+      `webhook:${webhookId}`
+    );
+
+  if (!cloudAttachments) return await post(inlineAttachments(), resolvedFiles.length > 0);
+
+  try {
+    return await post(cloudAttachments, false);
+  } catch (e) {
+    if (!isUploadedAttachmentMissing(e)) throw e;
+    log(
+      "FLUXER",
+      `Webhook ${webhookId} rejected the cloud upload (UPLOADED_ATTACHMENT_NOT_FOUND), resending ${resolvedFiles.length} file(s) inline`
+    );
+    return await post(inlineAttachments(), true);
+  }
 }
 
 /**

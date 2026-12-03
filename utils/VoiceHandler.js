@@ -2,8 +2,8 @@ import { ChannelType as DiscordChannelType, Events as DiscordEvents, GatewayDisp
 import { Op } from "sequelize";
 import { Events as FluxerEvents } from "@fluxerjs/core";
 import { log } from "./Logger.js";
-import { MAX_REJOIN_ATTEMPTS, shouldScheduleRejoinAttempt } from "./voiceRejoinLimit.js";
-import { spawnBridge, killBridge, hasRunner, onRunnerAvailable } from "./VoiceRunnerServer.js";
+import { MAX_REJOIN_ATTEMPTS, REJOIN_COOLDOWN_MS, STABLE_BRIDGE_MS, rejoinDelayMs, shouldScheduleRejoinAttempt } from "./voiceRejoinLimit.js";
+import { spawnBridge, killBridge, hasRunner, onRunnerAvailable, sendBridgeCommand } from "./VoiceRunnerServer.js";
 import { fluxerClients, getFluxerClient, defaultFluxerClient } from "./FluxerClients.js";
 import { BridgeEndpoint, VoiceChannelMap } from "../db/index.js";
 const sessions = new Map();
@@ -13,6 +13,9 @@ const latestDiscordVoiceServer = new Map();
 const latestFluxerVoiceServer = new Map();
 const pendingRunnerRestarts = new Map();
 const restartBackoff = new Map();
+const credentialRefreshes = new Map();
+const credentialBackoff = new Map();
+const restartWatchdogs = new Map();
 const pendingJoinWatchdogs = new Map();
 const fluxerVoiceStates = new Map();
 const fluxerChannelOccupancy = new Map();
@@ -27,8 +30,19 @@ let _recoveryArmed = false;
 let _recoveryRunning = false;
 let _fluxerOnlyRecoveryRunning = false;
 let _reconcileTimer = null;
-const RESTART_DELAYS_MS = [2_000, 5_000, 10_000, 20_000, 30_000];
-const REJOIN_COOLDOWN_MS = 10 * 60_000;
+const CREDENTIAL_REFRESH_TIMEOUT_MS = 20_000;
+const JOIN_RATE_WINDOW_MS = 10_000;
+const JOIN_RATE_MAX = 10;
+const joinRateHits = [];
+function takeJoinSlot() {
+  const now = Date.now();
+  while (joinRateHits.length > 0 && now - joinRateHits[0] >= JOIN_RATE_WINDOW_MS) {
+    joinRateHits.shift();
+  }
+  if (joinRateHits.length >= JOIN_RATE_MAX) return false;
+  joinRateHits.push(now);
+  return true;
+}
 function normalizeInstanceId(instanceId) {
   return instanceId || "default";
 }
@@ -39,6 +53,26 @@ function fluxerClientFor(instanceId) {
 function getFluxerServerKey(instanceId, guildId, channelId) {
   const key = `${normalizeInstanceId(instanceId)}:${guildId}`;
   return channelId ? `${key}:${channelId}` : key;
+}
+function invalidateFluxerVoiceServer(instanceId, guildId, channelId) {
+  latestFluxerVoiceServer.delete(getFluxerServerKey(instanceId, guildId, channelId));
+  latestFluxerVoiceServer.delete(getFluxerServerKey(instanceId, guildId));
+}
+function invalidateFluxerTargets(targets) {
+  for (const target of targets ?? []) {
+    invalidateFluxerVoiceServer(target.instanceId, target.fluxerGuildId, target.fluxerChannelId);
+  }
+}
+function isLivekitTokenExpired(token) {
+  if (!token) return true;
+  const parts = token.split(".");
+  if (parts.length < 2) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return typeof payload.exp === "number" && payload.exp * 1000 <= Date.now() + 5_000;
+  } catch {
+    return false;
+  }
 }
 function getFluxerOccupancyKey(instanceId, guildId, channelId) {
   return `${normalizeInstanceId(instanceId)}:${guildId}:${channelId}`;
@@ -463,13 +497,13 @@ function updateFluxerVoiceState(instanceId, guildId, userId, channelId) {
     adjustFluxerOccupancy(instanceId, guildId, channelId, 1);
   }
 }
-function clearRestartBackoff(channelId) {
-  const state = restartBackoff.get(channelId);
-  if (!state) return;
-  if (state.timer) {
-    clearTimeout(state.timer);
-  }
-  restartBackoff.delete(channelId);
+const liveSince = new Map();
+function noteBridgeReady(channelId) {
+  if (!liveSince.has(channelId)) liveSince.set(channelId, Date.now());
+}
+function bridgeWasStable(channelId) {
+  const since = liveSince.get(channelId);
+  return typeof since === "number" && Date.now() - since >= STABLE_BRIDGE_MS;
 }
 function clearPendingJoinWatchdog(channelId) {
   const timer = pendingJoinWatchdogs.get(channelId);
@@ -479,35 +513,227 @@ function clearPendingJoinWatchdog(channelId) {
 }
 function scheduleSessionRejoin(channelId, guildId, options) {
   const existing = restartBackoff.get(channelId);
+  if ((existing?.cooldownUntil ?? 0) > Date.now()) {
+    log("VOICE", `Not rejoining channel ${channelId}; still in cooldown`);
+    return;
+  }
   if (existing?.timer) {
+    if (options.requireFreshFluxer) existing.requireFreshFluxer = true;
+    if (options.requireFreshDiscord) existing.requireFreshDiscord = true;
     log("VOICE", `Rejoin already scheduled for channel ${channelId}; keeping existing backoff`);
     return;
   }
-  const attempt = (existing?.attempt ?? 0) + 1;
+  const wasStable = options.stable ?? bridgeWasStable(channelId);
+  const streak = wasStable ? 0 : (existing?.attempt ?? 0);
+  const attempt = streak + 1;
   if (!shouldScheduleRejoinAttempt(attempt)) {
     restartBackoff.set(channelId, { attempt: 0, timer: null, cooldownUntil: Date.now() + REJOIN_COOLDOWN_MS });
+    liveSince.delete(channelId);
     log(
       "VOICE",
       `Not rejoining channel ${channelId}; reached max attempts (${MAX_REJOIN_ATTEMPTS}) after ${options.reason}, cooling down ${REJOIN_COOLDOWN_MS / 60_000} minutes`
     );
     return;
   }
-  const delay = RESTART_DELAYS_MS[Math.min(attempt - 1, RESTART_DELAYS_MS.length - 1)];
+  if (streak === 0) liveSince.delete(channelId);
+  const delay = rejoinDelayMs(attempt);
   log("VOICE", `Scheduling rejoin for channel ${channelId} in ${delay}ms (${options.reason}, attempt ${attempt})`);
   const timer = setTimeout(() => {
     const state = restartBackoff.get(channelId);
     if (!state || state.timer !== timer) return;
-    restartBackoff.set(channelId, { attempt: state.attempt, timer: null });
-    void rejoinMappedChannel(guildId, channelId, {
+    const runOptions = {
       allowWithoutDiscord: options.allowWithoutDiscord,
-      requireFreshDiscord: options.requireFreshDiscord,
-    });
+      requireFreshDiscord: options.requireFreshDiscord || state.requireFreshDiscord,
+      requireFreshFluxer: options.requireFreshFluxer || state.requireFreshFluxer,
+    };
+    restartBackoff.set(channelId, { attempt: state.attempt, timer: null });
+    void rejoinMappedChannel(guildId, channelId, runOptions);
   }, delay);
-  restartBackoff.set(channelId, { attempt, timer });
+  restartBackoff.set(channelId, {
+    attempt,
+    timer,
+    requireFreshDiscord: options.requireFreshDiscord,
+    requireFreshFluxer: options.requireFreshFluxer,
+  });
 }
 function clearPendingChannel(channelId) {
   clearPendingJoinWatchdog(channelId);
   pending.delete(channelId);
+}
+function clearCredentialRefresh(channelId) {
+  const refresh = credentialRefreshes.get(channelId);
+  if (!refresh) return;
+  if (refresh.timeout) clearTimeout(refresh.timeout);
+  if (refresh.retryTimer) clearTimeout(refresh.retryTimer);
+  credentialRefreshes.delete(channelId);
+}
+function clearRestartWatchdog(channelId) {
+  const timer = restartWatchdogs.get(channelId);
+  if (!timer) return;
+  clearTimeout(timer);
+  restartWatchdogs.delete(channelId);
+}
+function armRestartWatchdog(channelId) {
+  if (restartWatchdogs.has(channelId)) return;
+  const timer = setTimeout(() => {
+    restartWatchdogs.delete(channelId);
+    const session = sessions.get(channelId);
+    if (!session || !session.restartRequested) return;
+    log("VOICE", `Restart for ${channelId} did not complete; forcing a rejoin`);
+    const freshFluxer = Boolean(session.restartFreshFluxer);
+    const targets = session.targets ?? [];
+    const guildId = session.guildId;
+    const voiceClient = session.voiceClient;
+    sessions.delete(channelId);
+    clearCredentialRefresh(channelId);
+    liveSince.delete(channelId);
+    sendLeaveOps(voiceClient, guildId, targets, true, channelId);
+    scheduleSessionRejoin(channelId, guildId, {
+      allowWithoutDiscord: getFluxerTargetCount(targets) > 0,
+      requireFreshDiscord: true,
+      requireFreshFluxer: freshFluxer,
+      reason: "restart watchdog",
+    });
+  }, 15_000);
+  restartWatchdogs.set(channelId, timer);
+}
+function beginCredentialRefresh(channelId, session, reason, onlyTargets = null) {
+  if (!session || session.stopping) return;
+  const targets = (onlyTargets?.length ? onlyTargets : session.targets ?? []).filter(Boolean);
+  if (targets.length === 0) return;
+  session.awaitingCredentials = true;
+  liveSince.delete(channelId);
+  invalidateFluxerTargets(targets);
+  let refresh = credentialRefreshes.get(channelId);
+  if (!refresh) {
+    refresh = { targets: [], missing: new Set(), reason, timeout: null, retryTimer: null };
+    credentialRefreshes.set(channelId, refresh);
+    refresh.timeout = setTimeout(() => {
+      credentialRefreshes.delete(channelId);
+      log("VOICE", `Timed out waiting for fresh Fluxer credentials for ${channelId}; restarting bridge`);
+      const current = sessions.get(channelId);
+      if (current) {
+        requestSessionRestart(channelId, "fresh credentials timed out", { requireFreshFluxer: true });
+      }
+    }, CREDENTIAL_REFRESH_TIMEOUT_MS);
+  }
+  for (const target of targets) {
+    if (!refresh.targets.includes(target)) refresh.targets.push(target);
+    refresh.missing.add(`${target.instanceId}:${target.fluxerChannelId}`);
+    target.livekitUrl = undefined;
+    target.livekitToken = undefined;
+  }
+  const backoff = credentialBackoff.get(channelId) ?? { attempts: 0, nextAt: 0 };
+  const now = Date.now();
+  const requestTargets = () => {
+    for (const target of refresh.targets) joinFluxerVoice(target);
+    log("VOICE", `Requested fresh Fluxer voice state for ${channelId} (${reason})`);
+  };
+  if (now >= backoff.nextAt) {
+    if (refresh.retryTimer) {
+      clearTimeout(refresh.retryTimer);
+      refresh.retryTimer = null;
+    }
+    backoff.attempts += 1;
+    backoff.nextAt = now + Math.min(60_000, 1_000 * 2 ** Math.min(backoff.attempts - 1, 6));
+    credentialBackoff.set(channelId, backoff);
+    requestTargets();
+  } else {
+    const wait = backoff.nextAt - now;
+    if (!refresh.retryTimer) {
+      log("VOICE", `Delaying fresh Fluxer voice state for ${channelId} by ${wait}ms (attempt ${backoff.attempts})`);
+      refresh.retryTimer = setTimeout(() => {
+        refresh.retryTimer = null;
+        const current = sessions.get(channelId);
+        if (!current || !credentialRefreshes.has(channelId)) return;
+        backoff.attempts += 1;
+        backoff.nextAt = Date.now() + Math.min(60_000, 1_000 * 2 ** Math.min(backoff.attempts - 1, 6));
+        credentialBackoff.set(channelId, backoff);
+        requestTargets();
+      }, wait);
+    }
+  }
+}
+function consumeFluxerCredentials(instanceId, guildId, channelId, livekitUrl, livekitToken) {
+  for (const [discordChannelId, refresh] of [...credentialRefreshes]) {
+    const resolved = [];
+    for (const target of refresh.targets) {
+      if (target.instanceId !== normalizeInstanceId(instanceId)) continue;
+      if (target.fluxerGuildId !== guildId) continue;
+      if (channelId && target.fluxerChannelId !== channelId) continue;
+      target.livekitUrl = livekitUrl;
+      target.livekitToken = livekitToken;
+      refresh.missing.delete(`${target.instanceId}:${target.fluxerChannelId}`);
+      resolved.push(target);
+    }
+    if (resolved.length === 0) continue;
+    const session = sessions.get(discordChannelId);
+    if (session) {
+      session.fluxerEmpty = false;
+    }
+    const rooms = resolved.map(target => ({
+      url: target.livekitUrl,
+      token: target.livekitToken,
+      instanceId: target.instanceId,
+      channelId: target.fluxerChannelId,
+    }));
+    const sent = sendBridgeCommand(discordChannelId, { type: "voice-credentials", rooms });
+    log(
+      "VOICE",
+      `Delivered fresh Fluxer credentials for ${discordChannelId} (${resolved.length}/${refresh.targets.length} rooms, ${sent ? "sent to bridge" : "no runner"})`,
+    );
+    if (refresh.missing.size > 0) continue;
+    if (refresh.timeout) clearTimeout(refresh.timeout);
+    if (refresh.retryTimer) clearTimeout(refresh.retryTimer);
+    credentialRefreshes.delete(discordChannelId);
+    if (session) session.awaitingCredentials = false;
+    if (!sent && session) {
+      requestSessionRestart(discordChannelId, "no runner for fresh credentials", {
+        requireFreshFluxer: true,
+      });
+    }
+  }
+}
+function handleFluxerVoiceStateLost(instanceId, guildId, reason) {
+  const normalized = normalizeInstanceId(instanceId);
+  let affectedSessions = 0;
+  let affectedPending = 0;
+  for (const [channelId, session] of [...sessions]) {
+    const targets = (session.targets ?? []).filter(
+      target => target.instanceId === normalized && target.fluxerGuildId === guildId,
+    );
+    if (targets.length === 0) continue;
+    affectedSessions += 1;
+    beginCredentialRefresh(channelId, session, reason, targets);
+  }
+  for (const [channelId, creds] of [...pending]) {
+    const targets = getSessionTargets(creds).filter(
+      target => target.instanceId === normalized && target.fluxerGuildId === guildId,
+    );
+    if (targets.length === 0) continue;
+    affectedPending += 1;
+    for (const target of targets) {
+      invalidateFluxerVoiceServer(target.instanceId, target.fluxerGuildId, target.fluxerChannelId);
+      const pendingTarget = (creds.targets ?? []).find(
+        candidate =>
+          candidate.instanceId === target.instanceId &&
+          candidate.fluxerChannelId === target.fluxerChannelId,
+      );
+      if (pendingTarget) {
+        pendingTarget.livekitUrl = undefined;
+        pendingTarget.livekitToken = undefined;
+      }
+      joinFluxerVoice(target);
+    }
+    pending.set(channelId, creds);
+  }
+  latestFluxerVoiceServer.delete(getFluxerServerKey(normalized, guildId));
+  if (affectedSessions > 0 || affectedPending > 0) {
+    log(
+      "VOICE",
+      `Fluxer voice state lost for ${normalized}/${guildId} (${reason}); refreshing ${affectedSessions} active and ${affectedPending} pending bridge(s)`,
+    );
+  }
 }
 function clearPendingForDiscordGuild(guildId, keepChannelId, onlyClient) {
   for (const [channelId, creds] of pending) {
@@ -601,18 +827,31 @@ function getFluxerTargetCount(targets) {
     0
   );
 }
-function requestSessionRestart(channelId, reason) {
+function requestSessionRestart(channelId, reason, options = {}) {
   const session = sessions.get(channelId);
   if (!session || session.stopping || session.restartRequested) return;
   session.restartRequested = true;
+  session.restartFreshFluxer = Boolean(options.requireFreshFluxer);
+  session.restartReason = reason;
   log("VOICE", `Restarting session for channel ${channelId}: ${reason}`);
-  killBridge(channelId);
+  armRestartWatchdog(channelId);
+  const sent = killBridge(channelId);
+  if (!sent) {
+    sessions.delete(channelId);
+    pendingRunnerRestarts.set(channelId, { guildId: session.guildId });
+    log("VOICE", `No runner for ${channelId}; queued restart for when one reconnects`);
+  }
 }
 async function flushPendingRunnerRestarts() {
   if (!_discordClient || !hasRunner() || pendingRunnerRestarts.size === 0) return;
   for (const [channelId, { guildId }] of [...pendingRunnerRestarts]) {
-    await rejoinMappedChannel(guildId, channelId, { requireFreshDiscord: true });
     pendingRunnerRestarts.delete(channelId);
+    scheduleSessionRejoin(channelId, guildId, {
+      requireFreshDiscord: true,
+      requireFreshFluxer: true,
+      reason: "runner reconnected",
+    });
+    await new Promise(resolve => setTimeout(resolve, 250 + Math.random() * 750));
   }
 }
 async function recoverActiveVoiceBridges(reason) {
@@ -679,6 +918,7 @@ async function rejoinMappedChannel(guildId, channelId, options = {}) {
   log("VOICE", `Rejoining Discord VC ${channelId}`);
   await sendJoinOp(guildId, channelId, {
     requireFreshDiscord: options.requireFreshDiscord,
+    requireFreshFluxer: options.requireFreshFluxer,
   });
 }
 export async function setupVoiceHandling(discordClient, extraVoiceClients = []) {
@@ -764,6 +1004,10 @@ export async function setupVoiceHandling(discordClient, extraVoiceClients = []) 
     fluxerClient.on(FluxerEvents.VoiceServerUpdate, async data => {
       const { guild_id: fluxerGuildId, channel_id: fluxerChannelId, endpoint: livekitUrl, token: livekitToken } = data;
       if (!fluxerGuildId || !livekitUrl || !livekitToken) return;
+      if (isLivekitTokenExpired(livekitToken)) {
+        log("VOICE", `Fluxer sent an already-expired LiveKit token for guild ${fluxerGuildId}; ignoring`);
+        return;
+      }
       latestFluxerVoiceServer.set(getFluxerServerKey(instanceId, fluxerGuildId, fluxerChannelId), {
         livekitUrl,
         livekitToken,
@@ -783,6 +1027,7 @@ export async function setupVoiceHandling(discordClient, extraVoiceClients = []) 
         log("VOICE", `Got Fluxer voice server for ${channelId} (${instanceId})`);
         await maybeLaunch(channelId);
       }
+      consumeFluxerCredentials(instanceId, fluxerGuildId, fluxerChannelId, livekitUrl, livekitToken);
       for (const [key, entry] of [...fluxerOnlyPending]) {
         const relevant = entry.targets.some(
           target =>
@@ -795,10 +1040,17 @@ export async function setupVoiceHandling(discordClient, extraVoiceClients = []) 
       }
     });
     fluxerClient.on(FluxerEvents.VoiceStatesSync, data => {
+      const selfId = fluxerClient.user?.id;
+      const selfInVoice = selfId
+        ? data.voiceStates.some(state => state.user_id === selfId && state.channel_id)
+        : false;
       for (const state of data.voiceStates) {
-        if (state.user_id === fluxerClient.user?.id) continue;
+        if (state.user_id === selfId) continue;
         if (state.member?.user?.bot) continue;
         updateFluxerVoiceState(instanceId, data.guildId, state.user_id, state.channel_id);
+      }
+      if (selfId && !selfInVoice) {
+        handleFluxerVoiceStateLost(instanceId, data.guildId, "gateway voice state sync missing this bot");
       }
       if (_recoveryArmed) {
         scheduleStartupRecovery(`Fluxer voice sync for guild ${data.guildId} (${instanceId})`);
@@ -806,6 +1058,11 @@ export async function setupVoiceHandling(discordClient, extraVoiceClients = []) 
     });
     fluxerClient.on("voiceStateUpdate", async data => {
       if (!data.guild_id) return;
+      if (data.user_id === fluxerClient.user?.id && !data.channel_id) {
+        log("VOICE", `Fluxer dropped this bot's voice state (${instanceId}) guild=${data.guild_id}`);
+        handleFluxerVoiceStateLost(instanceId, data.guild_id, "gateway dropped voice state");
+        return;
+      }
       if (data.user_id !== fluxerClient.user?.id && !data.member?.user?.bot) {
         updateFluxerVoiceState(instanceId, data.guild_id, data.user_id, data.channel_id);
       }
@@ -892,6 +1149,16 @@ async function sendJoinOp(guildId, channelId, options = {}) {
     log("VOICE", `Join already in progress for channel ${channelId}; skipping duplicate request`);
     return;
   }
+  if (!takeJoinSlot()) {
+    log("VOICE", `Join rate limit hit; deferring join for ${channelId}`);
+    scheduleSessionRejoin(channelId, guildId, {
+      allowWithoutDiscord: getFluxerTargetCount(targets) > 0,
+      requireFreshDiscord: options.requireFreshDiscord,
+      requireFreshFluxer: options.requireFreshFluxer,
+      reason: "global join rate limit",
+    });
+    return;
+  }
   const voiceClient = pickVoiceClient(guildId, channelId);
   if (!voiceClient) {
     log("VOICE", `No free Discord client for guild=${guildId} channel=${channelId}; add another token to DiscordVoiceTokens`);
@@ -909,16 +1176,31 @@ async function sendJoinOp(guildId, channelId, options = {}) {
   const discordState = latestDiscordVoiceState.get(stateKey);
   const discordServer = latestDiscordVoiceServer.get(stateKey);
   const requireFreshDiscord = options.requireFreshDiscord ?? false;
+  const requireFreshFluxer = options.requireFreshFluxer ?? false;
   for (const target of targets) {
+    if (requireFreshFluxer) {
+      invalidateFluxerVoiceServer(target.instanceId, target.fluxerGuildId, target.fluxerChannelId);
+      target.livekitUrl = undefined;
+      target.livekitToken = undefined;
+      continue;
+    }
     const fluxerServer =
       latestFluxerVoiceServer.get(getFluxerServerKey(target.instanceId, target.fluxerGuildId, target.fluxerChannelId)) ??
       latestFluxerVoiceServer.get(getFluxerServerKey(target.instanceId, target.fluxerGuildId));
+    if (isLivekitTokenExpired(fluxerServer?.livekitToken)) {
+      invalidateFluxerVoiceServer(target.instanceId, target.fluxerGuildId, target.fluxerChannelId);
+      target.livekitUrl = undefined;
+      target.livekitToken = undefined;
+      continue;
+    }
     target.livekitUrl = fluxerServer?.livekitUrl;
     target.livekitToken = fluxerServer?.livekitToken;
   }
   log(
     "VOICE",
-    `Preparing join for ${channelId}${requireFreshDiscord ? " with fresh Discord state" : ""} (Fluxer ${instanceList})`
+    `Preparing join for ${channelId}${requireFreshDiscord ? " with fresh Discord state" : ""}${
+      requireFreshFluxer ? " with fresh Fluxer state" : ""
+    } (Fluxer ${instanceList})`
   );
   pending.set(channelId, {
     guildId,
@@ -950,6 +1232,7 @@ async function sendJoinOp(guildId, channelId, options = {}) {
     scheduleSessionRejoin(channelId, guildId, {
       allowWithoutDiscord: getFluxerTargetCount(targets) > 0,
       requireFreshDiscord: true,
+      requireFreshFluxer: true,
       reason: "voice credentials timed out",
     });
   }, joinTimeoutMs);
@@ -1028,52 +1311,98 @@ async function maybeLaunch(channelId) {
         const session = sessions.get(channelId);
         if (!session) return;
         if (msg === "bridge-ready") {
-          clearRestartBackoff(channelId);
+          noteBridgeReady(channelId);
           session.fluxerEmpty = false;
         } else if (msg === "fluxer-empty") {
           session.fluxerEmpty = true;
           checkAndMaybeStop(channelId);
         } else if (msg === "fluxer-joined") {
           session.fluxerEmpty = false;
+        } else if (msg && typeof msg === "object" && msg.type) {
+          if (msg.type === "voice:credentials-required") {
+            if (msg.source === "discord") {
+              session.discordDisconnected = true;
+              log("VOICE", `Bridge ${channelId} lost its Discord voice state (${msg.reason ?? "unknown"}); letting it exit`);
+              return;
+            }
+            if (!session.awaitingCredentials) {
+              session.awaitingCredentials = true;
+              log("VOICE", `Bridge ${channelId} needs fresh Fluxer credentials (${msg.reason ?? "unknown"})`);
+            }
+            const affectedTarget = (session.targets ?? []).find(
+              target =>
+                target.instanceId === normalizeInstanceId(msg.instanceId) &&
+                (!msg.channelId || target.fluxerChannelId === msg.channelId),
+            );
+            beginCredentialRefresh(
+              channelId,
+              session,
+              msg.reason ?? "bridge requested credentials",
+              affectedTarget ? [affectedTarget] : null,
+            );
+          } else if (msg.type === "voice:healthy") {
+            noteBridgeReady(channelId);
+            credentialBackoff.delete(channelId);
+          } else if (msg.type === "voice:credentials-timeout") {
+            log("VOICE", `Bridge ${channelId} gave up waiting for credentials (${msg.reason ?? "unknown"})`);
+          }
         }
       },
       onExit(code) {
         log("VOICE", `Bridge exited (code ${code})`);
         const session = sessions.get(channelId);
+        const stopping = session?.stopping ?? false;
         const restartRequested = session?.restartRequested ?? false;
+        const restartFreshFluxer = Boolean(session?.restartFreshFluxer);
+        const discordDisconnected = Boolean(session?.discordDisconnected);
         const exitTargets = session?.targets ?? readyTargets;
         const fluxerCount = getFluxerTargetCount(exitTargets);
         const requireFreshDiscord = true;
+        const stable = bridgeWasStable(channelId);
+        liveSince.delete(channelId);
+        clearCredentialRefresh(channelId);
+        clearRestartWatchdog(channelId);
         {
           const botId = getClientUserId(voiceClient);
           latestDiscordVoiceServer.delete(getDiscordStateKey(botId, guildId));
           latestDiscordVoiceState.delete(getDiscordStateKey(botId, guildId));
         }
         if (code === 6 || code === 7) {
-          for (const target of exitTargets) {
-            latestFluxerVoiceServer.delete(getFluxerServerKey(target.instanceId, target.fluxerGuildId));
-            latestFluxerVoiceServer.delete(
-              getFluxerServerKey(target.instanceId, target.fluxerGuildId, target.fluxerChannelId)
-            );
-          }
+          invalidateFluxerTargets(exitTargets);
         }
         sessions.delete(channelId);
+        if (stopping) {
+          sendLeaveOps(voiceClient, guildId, exitTargets, true, channelId);
+          log("VOICE", `Bridge ${channelId} stopped intentionally; not rejoining`);
+          return;
+        }
         if (restartRequested) {
           sendLeaveOps(voiceClient, guildId, exitTargets, false, channelId);
-          void rejoinMappedChannel(guildId, channelId, { requireFreshDiscord: true });
+          scheduleSessionRejoin(channelId, guildId, {
+            allowWithoutDiscord: fluxerCount > 0,
+            requireFreshDiscord: true,
+            requireFreshFluxer: restartFreshFluxer,
+            stable,
+            reason: session?.restartReason ?? "session restart",
+          });
         } else if (typeof code === "number" && code !== 0) {
           sendLeaveOps(voiceClient, guildId, exitTargets, requireFreshDiscord, channelId);
           scheduleSessionRejoin(channelId, guildId, {
             allowWithoutDiscord: fluxerCount > 0,
             requireFreshDiscord,
-            reason: `bridge failure code ${code}`,
+            requireFreshFluxer: discordDisconnected ? false : true,
+            stable,
+            reason: discordDisconnected ? "discord voice state lost" : `bridge failure code ${code}`,
           });
         } else if (code === null) {
-          sendLeaveOps(voiceClient, guildId, exitTargets, false, channelId);
           pendingRunnerRestarts.set(channelId, { guildId });
           log("VOICE", `Queued rejoin for channel ${channelId} until a runner reconnects`);
         } else {
           sendLeaveOps(voiceClient, guildId, exitTargets, true, channelId);
+        }
+        if (stable) {
+          credentialBackoff.delete(channelId);
+          log("VOICE", `Bridge ${channelId} had been stable; its failure streak is cleared`);
         }
       },
       onError(message) {
@@ -1098,6 +1427,9 @@ function stopSession(channelId) {
   const session = sessions.get(channelId);
   if (!session || session.stopping) return;
   session.stopping = true;
+  clearCredentialRefresh(channelId);
+  clearRestartWatchdog(channelId);
+  credentialBackoff.delete(channelId);
   killBridge(channelId);
   log("VOICE", `Session stopped for channel ${channelId}`);
 }

@@ -11,6 +11,7 @@ const runners = new Map();
 const channelRunner = new Map();
 const handlers = new Map();
 const pendingSpawns = new Map();
+const channelGenerations = new Map();
 function runnerLoad(ws) {
   let n = 0;
   for (const assigned of channelRunner.values()) {
@@ -73,6 +74,10 @@ wss.on("connection", (ws, req) => {
     }
     const h = handlers.get(msg.channelId);
     if (!h) return;
+    const expectedGeneration = channelGenerations.get(msg.channelId);
+    if (msg.generation !== undefined && expectedGeneration !== undefined && msg.generation !== expectedGeneration) {
+      return;
+    }
     if (msg.type === "message") h.onMessage(msg.msg);
     else if (msg.type === "exit") {
       handlers.delete(msg.channelId);
@@ -87,7 +92,7 @@ wss.on("connection", (ws, req) => {
         const next = selectRunner(req.livekitUrl, ws);
         if (next) {
           channelRunner.set(msg.channelId, next);
-          next.send(JSON.stringify({ type: "spawn", channelId: msg.channelId, env: req.env }));
+          next.send(JSON.stringify({ type: "spawn", channelId: msg.channelId, env: req.env, generation: req.generation }));
           return;
         }
         pendingSpawns.delete(msg.channelId);
@@ -145,20 +150,38 @@ export function spawnBridge(channelId, livekitUrl, env, callbacks) {
     log("VOICE", "No runner available, cannot spawn bridge");
     return false;
   }
+  const previousRunner = channelRunner.get(channelId);
+  if (previousRunner && previousRunner !== runner && previousRunner.readyState === WebSocket.OPEN) {
+    previousRunner.send(JSON.stringify({ type: "kill", channelId }));
+  }
+  const generation = (channelGenerations.get(channelId) ?? 0) + 1;
+  channelGenerations.set(channelId, generation);
   handlers.set(channelId, callbacks);
   channelRunner.set(channelId, runner);
-  pendingSpawns.set(channelId, { livekitUrl, env });
-  runner.send(JSON.stringify({ type: "spawn", channelId, env }));
+  pendingSpawns.set(channelId, { livekitUrl, env, generation });
+  runner.send(JSON.stringify({ type: "spawn", channelId, env, generation }));
   log("VOICE", `Assigning ${channelId} to runner region=${runners.get(runner)?.region || "any"} load=${runnerLoad(runner)}`);
   return true;
 }
+
 export function killBridge(channelId) {
   pendingSpawns.delete(channelId);
   const runner = channelRunner.get(channelId);
+  const handlersForChannel = handlers.get(channelId);
   if (runner && runner.readyState === WebSocket.OPEN) {
     runner.send(JSON.stringify({ type: "kill", channelId }));
-  } else {
-    handlers.delete(channelId);
-    channelRunner.delete(channelId);
+    return true;
   }
+  handlers.delete(channelId);
+  channelRunner.delete(channelId);
+  if (handlersForChannel) {
+    Promise.resolve().then(() => handlersForChannel.onExit(null));
+  }
+  return false;
+}
+export function sendBridgeCommand(channelId, payload) {
+  const runner = channelRunner.get(channelId);
+  if (!runner || runner.readyState !== WebSocket.OPEN) return false;
+  runner.send(JSON.stringify({ ...payload, channelId }));
+  return true;
 }

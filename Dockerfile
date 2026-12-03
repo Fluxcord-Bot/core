@@ -12,7 +12,8 @@ ENV PNPM_HOME="/pnpm"
 
 ENV PATH="$PNPM_HOME:$PATH"
 
-RUN npm install -g pnpm
+# pnpm 12.25.xxxxxxxxxxxxxxxxxxx bundles tar 8 with node-gyp 12.3.0 and breaks native builds so i had to add this D:
+RUN npm install -g pnpm@12.24.0
 
 WORKDIR /app
 
