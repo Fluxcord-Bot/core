@@ -12,7 +12,7 @@ import {
 } from "../EmojiStickerParser.js";
 import { discordEmbedToFluxer, fluxerEmbedToDiscord, isPlatformPreviewEmbed } from "../EmbedConverter.js";
 import { refreshDiscordCdnLinks } from "../CdnLinkRefresher.js";
-import { processSticker } from "../StickerProcessor.js";
+import { processSticker, processLottieSticker } from "../StickerProcessor.js";
 import { cloudUploadAttachments } from "../CloudUpload.js";
 import { checkEmbedPerms, checkPingPerms } from "../CheckManageServerPerms.js";
 import { isBridgeToggleEnabled } from "../BridgeToggle.js";
@@ -238,11 +238,13 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
       stickerUrl = `${String(mediaBase).replace(/\/$/, "")}/stickers/${sticker.id}.webp?size=320&animated=${sticker.animated}`;
       animated = sticker.animated === true;
     }
-    if (!stickerUrl || stickerUrl.endsWith("json")) {
-      if (stickerUrl) stickerLottie.push(sticker.name);
-      continue;
+    let processed = null;
+    if (stickerUrl && stickerUrl.endsWith("json")) {
+      processed = await processLottieSticker(stickerUrl, sticker.name);
+      if (!processed) stickerLottie.push(sticker.name);
+    } else if (stickerUrl) {
+      processed = await processSticker(stickerUrl, { animated, name: sticker.name });
     }
-    const processed = await processSticker(stickerUrl, { animated, name: sticker.name });
     if (processed) {
       if (targetPlatform === "fluxer") {
         files.push({ name: processed.filename, data: processed.buffer, contentType: processed.contentType });

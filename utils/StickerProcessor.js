@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { Buffer } from "node:buffer";
-
+import { parse, gif, png } from "lottie.js";
 import { log } from "./Logger.js";
 
 // Magic param strings came from Thororen & Equicord team (MoreStickers & Fake Nitros plugin)
@@ -12,21 +12,23 @@ const STATIC_PARAMS = "scale=160:160:force_original_aspect_ratio=decrease,pad=16
 const ANIMATED_PARAMS =
   "format=rgba,scale=160:160:force_original_aspect_ratio=decrease,pad=160:160:(ow-iw)/2:(oh-ih)/2:color=0x00000000,split[s0][s1];[s0]palettegen=reserve_transparent=on:transparency_color=00000000[p];[s1][p]paletteuse=alpha_threshold=128";
 
-export async function processSticker(url, { animated = false, name = "sticker" } = {}) {
+export async function processSticker(urlOrBuffer, { animated = false, name = "sticker" } = {}) {
   let res = null;
-  try {
-    res = await fetch(url);
-  } catch (e) {
-    log("DEBUG", `StickerProcessor: sticker fetch failed, ${e.message}`);
-    return null;
+  if (!Buffer.isBuffer(urlOrBuffer)) {
+    try {
+      res = await fetch(urlOrBuffer);
+    } catch (e) {
+      log("DEBUG", `StickerProcessor: sticker fetch failed, ${e.message}`);
+      return null;
+    }
+
+    if (!res.ok) {
+      log("DEBUG", `StickerProcessor: HTTP bad, status ${res.status} for ${urlOrBuffer}`);
+      return null;
+    }
   }
 
-  if (!res.ok) {
-    log("DEBUG", `StickerProcessor: HTTP bad, status ${res.status} for ${url}`);
-    return null;
-  }
-
-  const rawBuffer = Buffer.from(await res.arrayBuffer());
+  const rawBuffer = Buffer.isBuffer(urlOrBuffer) ? urlOrBuffer : Buffer.from(await res.arrayBuffer());
 
   let ext;
   if (animated) {
@@ -89,6 +91,29 @@ export async function processSticker(url, { animated = false, name = "sticker" }
     return { buffer, filename: `${name}.${ext}`, contentType: `image/${ext}` };
   } catch (e) {
     log("DEBUG", `StickerProcessor: ffmpeg failed, ${e.message}`);
+    return null;
+  }
+}
+
+export async function processLottieSticker(urlOrBuffer, stickerName) {
+  try {
+    let data = urlOrBuffer;
+    if (!Buffer.isBuffer(data)) {
+      const res = await fetch(urlOrBuffer);
+      if (!res.ok) {
+        log("DEBUG", `StickerProcessor: lottie fetch failed, status ${res.status} for ${urlOrBuffer}`);
+        return null;
+      }
+      data = Buffer.from(await res.arrayBuffer());
+    }
+
+    const anim = parse(data.toString("utf8"));
+    const animated = anim.totalFrames > 1;
+    const rawBuffer = animated ? Buffer.from(await gif(anim)) : Buffer.from(await png(anim, 0));
+
+    return await processSticker(rawBuffer, { animated, name: stickerName });
+  } catch (e) {
+    log("DEBUG", `StickerProcessor: lottie conversion failed, ${e.message}`);
     return null;
   }
 }
