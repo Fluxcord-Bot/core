@@ -67,28 +67,45 @@ const command = {
   allowDM: true,
   async run(params, message, discordClient, fluxerClient) {
     const now = new Date();
-    const msg = await message.reply("Pinging...");
     const configuredInstances = getFluxerInstances();
-
     const fluxerInstances = [...fluxerClients.entries()];
+
+    let instanceStatus = {
+      ...Object.fromEntries(fluxerInstances.map(([instanceId]) => [instanceId, false])),
+      discord: false,
+    };
+
+    const msg = await message.reply(
+      `Pinging...\n${Object.entries(instanceStatus)
+        .map(([instanceId, status]) => `-# ${instanceId}: ${status ? "✅" : "⏳"}`)
+        .join("\n")}`
+    );
+
+    const updateInstance = async instanceId => {
+      instanceStatus[instanceId] = true;
+      try {
+        await msg.edit({
+          content: `Pinging...\n${Object.entries(instanceStatus)
+            .map(([instanceId, status]) => `-# ${instanceId}: ${status ? "✅" : "⏳"}`)
+            .join("\n")}`,
+        });
+      } catch {}
+    };
+
     const fluxerRestLatencies = await Promise.all(
       fluxerInstances.map(async ([instanceId, client]) => {
-        try {
-          await msg.edit({ content: `Pinging...\n-# attempting ${instanceId} REST` });
-        } catch {}
         const start = Date.now();
         try {
           await client.rest.get(FluxerRoutes.currentUser());
+          await updateInstance(instanceId);
           return { instanceId, value: `${Date.now() - start}ms` };
         } catch {
+          await updateInstance(instanceId);
           return { instanceId, value: "n/a" };
         }
       })
     );
 
-    try {
-      await msg.edit({ content: `Pinging...\n-# attempting discord REST` });
-    } catch {}
     const discordRestStart = Date.now();
     await discordClient.rest.get(Routes.currentApplication());
     const discordRestLatency = Date.now() - discordRestStart;
@@ -109,9 +126,9 @@ const command = {
     const countLines = [
       `${discordGuildCount} guild${discordGuildCount === 1 ? "" : "s"}, ${discordMemberCount} user${discordMemberCount === 1 ? "" : "s"}`,
     ];
-    try {
-      await msg.edit({ content: `Building embed...` });
-    } catch {}
+
+    await updateInstance("discord");
+
     for (const [instanceId, client] of fluxerInstances) {
       const rest = fluxerRestLatencies.find(entry => entry.instanceId === instanceId)?.value ?? "n/a";
       const ping =
