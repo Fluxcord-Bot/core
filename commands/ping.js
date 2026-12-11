@@ -73,6 +73,7 @@ const command = {
     const fluxerInstances = [...fluxerClients.entries()];
     const fluxerRestLatencies = await Promise.all(
       fluxerInstances.map(async ([instanceId, client]) => {
+        await msg.edit(`Pinging...\n-# attempting ${instanceId} REST`);
         const start = Date.now();
         try {
           await client.rest.get(FluxerRoutes.currentUser());
@@ -82,6 +83,8 @@ const command = {
         }
       })
     );
+
+    await msg.edit(`Pinging...\n-# attempting discord REST`);
     const discordRestStart = Date.now();
     await discordClient.rest.get(Routes.currentApplication());
     const discordRestLatency = Date.now() - discordRestStart;
@@ -102,6 +105,7 @@ const command = {
     const countLines = [
       `${discordGuildCount} guild${discordGuildCount === 1 ? "" : "s"}, ${discordMemberCount} user${discordMemberCount === 1 ? "" : "s"}`,
     ];
+    await msg.edit(`Building embed...`);
     for (const [instanceId, client] of fluxerInstances) {
       const rest = fluxerRestLatencies.find(entry => entry.instanceId === instanceId)?.value ?? "n/a";
       const ping =
