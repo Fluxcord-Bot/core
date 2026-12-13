@@ -84,12 +84,13 @@ const command = {
   description: "List guilds using Fluxcord",
   requireElevated: false,
   requireOwner: true,
-  params: `[page=0] [instance=default|discord] [sort:memberCount|endpointCount|messageCount=memberCount]`,
+  params: `[page=0] [instance=default|discord] [sort:memberCount|endpointCount|messageCount=memberCount] [searchTerm]`,
   async run(params, message, discordClient, fluxerClient) {
     const isFluxer = message instanceof FluxerMessage;
     const page = Number.parseInt(params[0] ?? "0") || 0;
     const instance = params[1] ?? (isFluxer ? "default" : "discord");
     const sortKey = params[2] ?? "memberCount";
+    const searchTerm = params[3];
     const PAGE_SIZE = 15;
 
     if (!["memberCount", "endpointCount", "messageCount"].includes(sortKey)) {
@@ -117,6 +118,10 @@ const command = {
       name: g.name,
       memberCount: g.memberCount ?? 0,
     }));
+
+    if (searchTerm) {
+      guilds = guilds.filter(x => x.name.toLowerCase().includes(searchTerm.toLowerCase()));
+    }
 
     const fillCounts = async list => {
       const ids = list.map(g => g.id);
@@ -151,7 +156,9 @@ const command = {
     }));
 
     const embed = new EmbedBuilder();
-    embed.setTitle(`Guilds on ${platform === "discord" ? "Discord" : (instanceName ?? "Fluxer")}`);
+    embed.setTitle(
+      `Guilds on ${platform === "discord" ? "Discord" : (instanceName ?? "Fluxer")}${searchTerm ? `, term "${searchTerm}"` : ""}`
+    );
     embed.setFooter({
       text: `Sorted by ${sortKey}, Page ${safePage + 1}/${totalPages}`,
     });
