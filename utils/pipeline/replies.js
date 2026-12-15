@@ -3,6 +3,7 @@ import { findLinkSiblings } from "../Bridging.js";
 import { processReplyContent } from "../ProcessReplyContent.js";
 import { indicatorPrefix } from "../NameIndicator.js";
 import { resolveUsername } from "../MentionResolver.js";
+import { canUserBridge } from "../UserOptOut.js";
 import { replyLineForPlatform } from "./emojiCfg.js";
 
 export async function findReplyCopy(targetChannelId, refMessageId) {
@@ -77,9 +78,33 @@ function discordUrlFor(endpoint, messageId) {
   return `https://discord.com/channels/${endpoint.guildId}/${endpoint.channelId}/${messageId}`;
 }
 
+async function replyTargetAuthor(target, refMessageId, refMessage) {
+  if (refMessage && !refMessage.webhookId) {
+    return {
+      platform: target.sourcePlatform ?? target.platform,
+      authorId: refMessage.author?.id,
+      guildId: refMessage.guildId ?? target.guildId,
+    };
+  }
+  const row = await MessageLink.findOne({ where: { messageId: refMessageId }, include: ["endpoint"] }).catch(() => null);
+  if (!row) return null;
+  return {
+    platform: row.endpoint?.platform,
+    authorId: row.authorId,
+    guildId: row.endpoint?.guildId,
+  };
+}
+
+async function replyTargetOptedOut(target, refMessageId, refMessage) {
+  const info = await replyTargetAuthor(target, refMessageId, refMessage);
+  if (!info?.authorId) return false;
+  return !(await canUserBridge(info.platform, info.authorId, info.guildId));
+}
+
 export async function renderReplyLine(target, refMessageId, refMessage) {
   if (!refMessageId) return "";
   const prefix = replyLineForPlatform(target.platform, target.instanceId);
+  if (await replyTargetOptedOut(target, refMessageId, refMessage)) return `${prefix}Unbridged message\n`;
   const originPlatform = refOriginPlatform(target, refMessage) ?? target.platform;
   let label = authorLabelFor(refMessage, target.platform, target.nameIndicator, originPlatform);
   if (target.platform === "discord") {
