@@ -56,6 +56,14 @@ export async function handleCreate(umsg, options = {}) {
     return;
   }
 
+  const selfIds = [umsg.client?.user?.id, umsg.ctx?.discordClient?.user?.id, umsg.ctx?.defaultFluxerClient?.user?.id].filter(
+    Boolean
+  );
+  if (umsg.author?.id && selfIds.includes(umsg.author.id)) {
+    log("DEBUG", `Create skip ${umsg.platform} id=${umsg.id} reason=selfBotMessage`);
+    return;
+  }
+
   if (!umsg.client?.token && !umsg.ctx.discordClient?.token) {
     log("DEBUG", `Create skip ${umsg.platform} id=${umsg.id} reason=noSourceClient`);
     return;

@@ -1,7 +1,7 @@
 import { MessageLink, BridgeEndpoint, BridgeGroup } from "../../db/index.js";
 import { Op } from "sequelize";
 import { deleteLogicalMessage, rewriteRepliesForDeleted } from "../LogicalMessage.js";
-import { markDeletedGroup } from "../Bridging.js";
+import { isDeletedGroup, markDeletedGroup } from "../Bridging.js";
 import { resolveFluxerClient } from "../FluxerClients.js";
 import { invalidateFluxerWebhookCache } from "../Webhooks.js";
 import { log } from "../Logger.js";
@@ -47,37 +47,46 @@ export async function handleBulkDelete(platform, channelId, messageIds, ctx) {
     return;
   }
 
-  const linkGroups = [...new Set(sourceRows.map(row => row.linkGroup))];
+  const linkGroups = [...new Set(sourceRows.map(row => row.linkGroup))].filter(group => !isDeletedGroup(group));
+  if (linkGroups.length === 0) {
+    log("DEBUG", `BulkDelete skip platform=${platform} channelId=${channelId} reason=alreadyDeleted`);
+    return;
+  }
+
+  const sourceRowIds = new Set(sourceRows.map(row => row.id));
+  const byTarget = new Map();
   for (const linkGroup of linkGroups) {
     const siblings = await MessageLink.findAll({ where: { linkGroup }, include: ["endpoint"] });
-    const sourceRowIds = new Set(sourceRows.map(row => row.id));
-    const byTarget = new Map();
     for (const row of siblings) {
       if (!row.endpoint || sourceRowIds.has(row.id) || !row.messageId) continue;
       const key = `${row.endpoint.platform}:${row.endpoint.channelId}`;
-      if (!byTarget.has(key)) byTarget.set(key, { endpoint: row.endpoint, ids: [] });
-      byTarget.get(key).ids.push(row.messageId);
+      if (!byTarget.has(key)) byTarget.set(key, { endpoint: row.endpoint, ids: new Set() });
+      byTarget.get(key).ids.add(row.messageId);
     }
-    for (const { endpoint, ids } of byTarget.values()) {
+  }
+
+  for (const { endpoint, ids } of byTarget.values()) {
+    try {
+      const channel =
+        endpoint.platform === "discord"
+          ? await ctx.discordClient.channels.fetch(endpoint.channelId).catch(() => null)
+          : await resolveFluxerClient(endpoint.instanceId)
+              .channels.fetch(endpoint.channelId)
+              .catch(() => null);
+      if (!channel?.isSendable?.()) continue;
+      const notice = await channel.send({ content: "Bridging bulk deletes, please wait..." });
       try {
-        const channel =
-          endpoint.platform === "discord"
-            ? await ctx.discordClient.channels.fetch(endpoint.channelId).catch(() => null)
-            : await resolveFluxerClient(endpoint.instanceId)
-                .channels.fetch(endpoint.channelId)
-                .catch(() => null);
-        if (!channel?.isSendable?.()) continue;
-        const notice = await channel.send({ content: "Bridging bulk deletes, please wait..." });
-        try {
-          await channel.bulkDelete(ids);
-        } catch {}
-        await notice.delete().catch(() => {});
-      } catch (e) {
-        log("BRIDGE", `Bulk delete mirror failed on ${endpoint.platform} channel ${endpoint.channelId}`, e);
-      }
+        await channel.bulkDelete([...ids]);
+      } catch {}
+      await notice.delete().catch(() => {});
+    } catch (e) {
+      log("BRIDGE", `Bulk delete mirror failed on ${endpoint.platform} channel ${endpoint.channelId}`, e);
     }
-    await deleteLogicalMessage(linkGroup, ctx.discordClient);
+  }
+
+  for (const linkGroup of linkGroups) {
     await rewriteRepliesForDeleted(linkGroup, ctx.discordClient);
+    await deleteLogicalMessage(linkGroup, ctx.discordClient);
   }
 }
 
