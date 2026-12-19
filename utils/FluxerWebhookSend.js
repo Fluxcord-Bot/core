@@ -30,18 +30,8 @@ function isUploadedAttachmentMissing(error) {
   return Array.isArray(errors) && errors.some(e => e?.code === "UPLOADED_ATTACHMENT_NOT_FOUND");
 }
 
-/**
- * @param {string} webhookId
- * @param {string} webhookToken
- * @param {import("@fluxerjs/core").Client} fluxerClient
- * @param {any} params
- * @returns {Promise<any>}
- */
-export async function sendFluxerWebhook(webhookId, webhookToken, fluxerClient, params) {
+async function resolveFiles(files) {
   const resolvedFiles = [];
-  const { files, threadId, thread_name, applied_tags, channelId, ...jsonPayload } = params;
-
-  log("DEBUG", `[FluxerWebhookSend] Preparing to send webhook with ${files?.length ?? 0} files.`);
 
   if (files) {
     for (let i = 0; i < files.length; i++) {
@@ -71,6 +61,22 @@ export async function sendFluxerWebhook(webhookId, webhookToken, fluxerClient, p
       }
     }
   }
+
+  return resolvedFiles;
+}
+
+/**
+ * @param {string} webhookId
+ * @param {string} webhookToken
+ * @param {import("@fluxerjs/core").Client} fluxerClient
+ * @param {any} params
+ * @returns {Promise<any>}
+ */
+export async function sendFluxerWebhook(webhookId, webhookToken, fluxerClient, params) {
+  const { files, threadId, thread_name, applied_tags, channelId, ...jsonPayload } = params;
+  const resolvedFiles = await resolveFiles(files);
+
+  log("DEBUG", `[FluxerWebhookSend] Preparing to send webhook with ${resolvedFiles.length} files.`);
 
   if (thread_name !== undefined) jsonPayload.thread_name = thread_name;
   if (applied_tags !== undefined) jsonPayload.applied_tags = applied_tags;
@@ -131,6 +137,22 @@ export async function sendFluxerWebhook(webhookId, webhookToken, fluxerClient, p
     );
     return await post(inlineAttachments(), true);
   }
+}
+
+export async function sendFluxerBotMessage(fluxerClient, channelId, params) {
+  const { files, threadId, ...jsonPayload } = params;
+  const resolvedFiles = await resolveFiles(files);
+  const attachments = resolvedFiles.map((entry, index) => toAttachmentPayload(entry.file, index));
+  const formFiles = resolvedFiles.map(entry => ({ name: entry.file.name, filename: entry.file.name, data: entry.data }));
+
+  return await withFluxerRateLimit(
+    () =>
+      fluxerClient.rest.post(`/channels/${channelId}/messages`, {
+        body: { ...jsonPayload, ...(attachments.length ? { attachments } : {}) },
+        ...(formFiles.length ? { files: formFiles } : {}),
+      }),
+    `channel:${channelId}`
+  );
 }
 
 /**

@@ -22,6 +22,8 @@ import { getFluxerInstanceConfig } from "../ConfigHandler.js";
 import { resolveFluxerClient } from "../FluxerClients.js";
 import { isDiscordSpoilerAttachment, toDiscordSpoilerFilename, SPOILER_ATTACHMENT_FLAG } from "../SpoilerAttachments.js";
 import { downloadFluxerAttachment } from "./download.js";
+import { mirrorDiscordEmojiToFluxer, mirrorFluxerEmojiToDiscord } from "../ReactionHandler.js";
+import { buildPollCreate } from "./polls.js";
 import Config from "../ConfigHandler.js";
 import { log } from "../Logger.js";
 
@@ -38,6 +40,44 @@ async function sourcePermissions(umsg, ctx) {
   const canUserPing = await checkPingPerms(umsg.guildId, umsg.author.id, client);
   const canUserEmbed = sourceIsWebhook(umsg) ? true : await checkEmbedPerms(umsg.guildId, umsg.channelId, umsg.author.id, client);
   return { canUserPing, canUserEmbed };
+}
+
+async function mirrorPollEmojis(umsg, targetEndpoint, ctx) {
+  const answers = umsg.poll?.answers ?? [];
+  if (!umsg.poll || umsg.platform === targetEndpoint.platform) return null;
+  if (!answers.some(answer => answer.emoji?.id)) return null;
+
+  const map = new Map();
+  for (const answer of answers) {
+    const emoji = answer.emoji;
+    if (!emoji?.id) continue;
+    try {
+      let mapped = null;
+      if (targetEndpoint.platform === "discord") {
+        mapped = await mirrorFluxerEmojiToDiscord(
+          emoji.id,
+          Boolean(emoji.animated),
+          ctx?.discordClient,
+          targetEndpoint.guildId,
+          emoji.name,
+          umsg.instanceId
+        );
+      } else {
+        const fluxerClient = resolveFluxerClient(targetEndpoint.instanceId);
+        const tempGuildId = getFluxerInstanceConfig(targetEndpoint.instanceId)?.FluxerTempEmojiGuildId;
+        mapped = await mirrorDiscordEmojiToFluxer(
+          emoji.id,
+          Boolean(emoji.animated),
+          fluxerClient,
+          targetEndpoint.guildId,
+          tempGuildId,
+          emoji.name
+        );
+      }
+      if (mapped) map.set(String(emoji.id), mapped);
+    } catch {}
+  }
+  return map.size ? map : null;
 }
 
 async function everyonePingEnabled(targetEndpoint) {
@@ -175,6 +215,11 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
   const forwarded = Boolean(umsg.forwardedSnapshot) || Boolean(opts.forwarded);
   const bridgeContent = opts.bridgeContent ?? { messageData: { parsedContent: umsg.content } };
   const targetPlatform = targetEndpoint.platform;
+  const pollEmojiMap = await mirrorPollEmojis(umsg, targetEndpoint, opts.ctx);
+  const pollPayload = umsg.poll ? buildPollCreate(umsg.poll, targetPlatform, undefined, pollEmojiMap) : null;
+  if (umsg.poll && !pollPayload) {
+    throw new Error(`Unable to bridge ${umsg.platform} poll ${umsg.id} (expired or invalid)`);
+  }
 
   const nameIndicator = await resolveNameIndicator(targetEndpoint.guildId, umsg.guildId).catch(() => undefined);
   const { canUserPing, canUserEmbed } = await sourcePermissions(umsg, opts.ctx);
@@ -278,16 +323,6 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
     embeds = await fluxerEmbedToDiscord({ content: umsg.content, embeds }, opts.ctx?.discordClient);
   }
 
-  if (umsg.platform === "discord" && umsg.type === MessageType.PollResult && targetPlatform === "fluxer") {
-    const fields = Object.fromEntries((umsg.embeds?.[0]?.fields ?? []).map(x => [x.name, x.value]));
-    const totalVotes = Number(fields.total_votes) || 0;
-    const victorVotes = Number(fields.victor_answer_votes) || 0;
-    const pct = totalVotes > 0 ? Math.round((victorVotes / totalVotes) * 100) : 0;
-    parts.length = 0;
-    parts.push(`-# ${identity.username}'s poll has closed! The winner was ${fields.victor_answer_text} (${pct}%)`);
-    embeds = [];
-  }
-
   if (targetPlatform === "fluxer") {
     for (const a of okAttachments) {
       files.push({
@@ -361,7 +396,7 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
   }
 
   let payloadContent = replyHeader + parts.join("");
-  if (!payloadContent.trim() && files.length === 0 && embeds.length === 0) {
+  if (!payloadContent.trim() && files.length === 0 && embeds.length === 0 && !pollPayload) {
     const rawStickers = umsg.raw?.stickers;
     log(
       "DEBUG",
@@ -372,11 +407,9 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
       } attachments=${umsg.attachments?.length ?? 0} embeds=${umsg.embeds?.length ?? 0} contentLen=${(umsg.content ?? "").length}`
     );
     payloadContent =
-      umsg.platform === "discord" && umsg.raw?.poll
-        ? "-# Sent a poll"
-        : umsg.platform === "discord" && stickerList.length
-          ? "-# Sent an unsupported sticker or empty message"
-          : "-# Sent an unsupported message";
+      umsg.platform === "discord" && stickerList.length
+        ? "-# Sent an unsupported sticker or empty message"
+        : "-# Sent an unsupported message";
   }
 
   const allowedMentions = {
@@ -395,6 +428,7 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
     flags,
     allowedMentions,
     messageReferenceOption,
+    poll: pollPayload ?? undefined,
     threadId: targetEndpoint.kind === "thread" ? targetEndpoint.channelId : null,
     attachmentUploads,
   };
@@ -409,6 +443,11 @@ export async function renderPlain(umsg, targetEndpoint) {
         ? { url: a.proxyUrl ?? a.url, name: a.filename }
         : { attachment: a.proxyUrl ?? a.url, name: a.filename }
     );
+  const pollEmojiMap = await mirrorPollEmojis(umsg, targetEndpoint, umsg.ctx);
+  const pollPayload = umsg.poll ? buildPollCreate(umsg.poll, targetEndpoint.platform, undefined, pollEmojiMap) : null;
+  if (umsg.poll && !pollPayload) {
+    throw new Error(`Unable to bridge ${umsg.platform} poll ${umsg.id} (expired or invalid)`);
+  }
   return {
     content: umsg.content ?? "",
     files,
@@ -417,6 +456,7 @@ export async function renderPlain(umsg, targetEndpoint) {
     avatarURL: undefined,
     flags: 0,
     allowedMentions: { parse: [] },
+    poll: pollPayload ?? undefined,
     threadId: targetEndpoint.kind === "thread" ? targetEndpoint.channelId : null,
     attachmentUploads: undefined,
   };

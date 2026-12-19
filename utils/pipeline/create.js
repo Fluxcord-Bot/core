@@ -19,10 +19,15 @@ import { resolveDiscordReference, resolveFluxerReference } from "./references.js
 import { isFluxerRateLimited } from "../FluxerRateLimit.js";
 import { resolveFluxerClient } from "../FluxerClients.js";
 import { attemptParseBridgedMessage } from "../MessageContentParser.js";
+import { endLinkedPolls, isPollResult } from "./pollEnd.js";
 import { pipelineCreate } from "./adapters.js";
 
 export async function handleCreate(umsg, options = {}) {
   if (umsg.guildId == null) return;
+  if (isPollResult(umsg)) {
+    await endLinkedPolls(umsg);
+    return;
+  }
   if (shouldSkipMessageType(umsg.platform, umsg.type)) return;
   if (umsg.platform === "fluxer" && umsg.id === umsg.channelId) return;
   if (umsg.platform === "discord" && umsg.id === umsg.channelId && umsg.raw?.channel?.isThread?.()) {
@@ -234,7 +239,7 @@ export async function handleCreate(umsg, options = {}) {
         ctx: umsg.ctx,
       });
 
-      if (emojiCount >= 3 && !earlyDone && !isFluxerRateLimited(`webhook:${targetEndpoint.webhookId}`)) {
+      if (emojiCount >= 3 && !umsg.poll && !earlyDone && !isFluxerRateLimited(`webhook:${targetEndpoint.webhookId}`)) {
         const earlyRender = await renderEarlyBridge(umsg, targetEndpoint, {
           forwarded: Boolean(umsg.forwardedSnapshot),
           bridgeContent,

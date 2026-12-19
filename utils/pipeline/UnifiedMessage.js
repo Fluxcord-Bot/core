@@ -1,6 +1,7 @@
 import { Message as DiscordMessage } from "discord.js";
 import { Message as FluxerMessage, PartialMessage as FluxerPartialMessage } from "@fluxerjs/core";
 import { isDiscordSpoilerAttachment, isFluxerSpoilerAttachment } from "../SpoilerAttachments.js";
+import { normalizeFluxerPoll, normalizeDiscordPoll } from "./polls.js";
 
 export const DISCORD_SKIP_TYPES = new Set([4, 5, 6, 18, 21, 22, 23, 24]);
 
@@ -84,6 +85,7 @@ function fromPlatform(platform, message, options = {}) {
     attachments: (source.attachments ?? []).map(a => normalizeAttachment(a, platform)),
     embeds: source.embeds ?? [],
     stickers: source.stickers ?? [],
+    poll: platform === "discord" ? normalizeDiscordPoll(message) : normalizeFluxerPoll(message),
     reference: normalizeReference(message),
     forwardedSnapshot: snapshot,
     flags: messageFlags(message),
@@ -110,6 +112,7 @@ export function fromFluxerPartial(message, options = {}) {
     attachments: [],
     embeds: [],
     stickers: [],
+    poll: null,
     reference: null,
     forwardedSnapshot: null,
     flags: { crosspost: false, suppressEmbeds: false, silent: false },

@@ -41,6 +41,10 @@ export async function handleEdit(umsg) {
     log("DEBUG", `Edit skip fluxer id=${umsg.id} reason=flag32`);
     return;
   }
+  if (umsg.poll) {
+    log("DEBUG", `Edit skip ${umsg.platform} id=${umsg.id} reason=pollMessage`);
+    return;
+  }
   log(
     "DEBUG",
     `Edit event ${umsg.platform} id=${umsg.id} channel=${umsg.channelId} author=${umsg.author.id} type=${umsg.type} contentLen=${(umsg.content ?? "").length}`

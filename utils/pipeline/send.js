@@ -1,6 +1,6 @@
 import { MessageLink } from "../../db/index.js";
 import { Op } from "sequelize";
-import { sendFluxerWebhook } from "../FluxerWebhookSend.js";
+import { sendFluxerBotMessage, sendFluxerWebhook } from "../FluxerWebhookSend.js";
 import { getDiscordWebhook, hasFluxerWebhook, invalidateFluxerWebhookCache } from "../Webhooks.js";
 import { createWebhookFor } from "../SetupHelper.js";
 import { BridgeEndpoint } from "../../db/index.js";
@@ -11,6 +11,148 @@ import { withFluxerRateLimit } from "../FluxerRateLimit.js";
 import { recordRelay, isDeletedGroup } from "../Bridging.js";
 import { deleteDiscordCopy, deleteFluxerCopy } from "../LogicalMessage.js";
 import { log } from "../Logger.js";
+
+function isUnknownMessage(error) {
+  return error?.code === "UNKNOWN_MESSAGE" || error?.code === "MESSAGE_NOT_FOUND";
+}
+
+function isEmojiRejected(error) {
+  const text = `${error?.code ?? ""} ${error?.message ?? ""} ${error?.rawBody ? JSON.stringify(error.rawBody) : ""} ${
+    error?.errors ? JSON.stringify(error.errors) : ""
+  }`;
+  return /emoji/i.test(text);
+}
+
+function stripDiscordPollEmojis(poll) {
+  return {
+    ...poll,
+    answers: poll.answers.map(answer =>
+      typeof answer.emoji === "string" && answer.emoji.includes(":") ? { text: answer.text } : answer
+    ),
+  };
+}
+
+function stripFluxerPollEmojis(poll) {
+  return {
+    ...poll,
+    answers: poll.answers.map(answer =>
+      answer.poll_media?.emoji?.id ? { poll_media: { text: answer.poll_media.text } } : answer
+    ),
+  };
+}
+
+function pollAttribution(umsg, render) {
+  const author = umsg.author;
+  const name = render.username ?? author?.globalName ?? author?.username;
+  if (!name) return null;
+  const discriminator = author?.discriminator == null ? null : String(author.discriminator);
+  const hidden = discriminator === "0" || discriminator === "0000";
+  const safeUsername = author?.username ? String(author.username).replace(/@/g, "@\u200b") : null;
+  const handle = safeUsername
+    ? discriminator && !hidden
+      ? ` (@${safeUsername}#${discriminator})`
+      : ` (@${safeUsername})`
+    : "";
+  return `-# Poll by ${String(name).replace(/@/g, "@\u200b")}${handle}`;
+}
+
+function pollContent(umsg, render, anonymousNote = false) {
+  const lines = [render.content, pollAttribution(umsg, render)];
+  if (anonymousNote && umsg.poll?.anonymousVoting) lines.push("-# Anonymous poll");
+  return lines.filter(Boolean).join("\n");
+}
+
+async function sendDiscordPoll(umsg, targetEndpoint, render, ctx) {
+  const channel = await ctx.discordClient.channels.fetch(targetEndpoint.channelId).catch(() => null);
+  if (!channel) return null;
+
+  const content = pollContent(umsg, render, true);
+  const payload = {
+    content,
+    embeds: render.embeds,
+    allowedMentions: render.allowedMentions,
+    flags: render.flags,
+    poll: render.poll,
+  };
+
+  let sent;
+  try {
+    sent = await channel.send(payload);
+  } catch (e) {
+    if (isEmojiRejected(e)) {
+      try {
+        sent = await channel.send({ ...payload, poll: stripDiscordPollEmojis(payload.poll) });
+        log("DISCORD", `Retried bridge ${umsg.platform} poll ${umsg.id} without unsupported poll emoji`);
+      } catch (e2) {
+        log("DISCORD", `Failed to bridge ${umsg.platform} poll ${umsg.id} into Discord channel ${targetEndpoint.channelId}`, e2);
+        throw e2;
+      }
+    } else {
+      log("DISCORD", `Failed to bridge ${umsg.platform} poll ${umsg.id} into Discord channel ${targetEndpoint.channelId}`, e);
+      throw e;
+    }
+  }
+
+  if (render.files?.length) {
+    try {
+      await channel.send({ files: render.files, allowedMentions: { parse: [] } });
+    } catch {}
+  }
+
+  try {
+    await maybePublishDiscordMessage(ctx.discordClient, targetEndpoint, sent.id);
+  } catch {}
+
+  log("DEBUG", `Pipeline bridged poll ${umsg.platform}Id=${umsg.id} discordId=${sent.id} endpoint=${targetEndpoint.id}`);
+  return sent;
+}
+
+async function sendFluxerPoll(umsg, targetEndpoint, render) {
+  const fluxerClient = resolveFluxerClient(targetEndpoint.instanceId);
+  const content = pollContent(umsg, render);
+  let params = {
+    content,
+    embeds: render.embeds,
+    files: render.files,
+    poll: render.poll,
+    allowed_mentions: render.allowedMentions,
+    flags: render.flags,
+    ...(render.messageReferenceOption ? { message_reference: render.messageReferenceOption } : {}),
+  };
+
+  let sent;
+  let strippedEmoji = false;
+  for (let attempt = 0; attempt < 3 && !sent; attempt++) {
+    try {
+      sent = await sendFluxerBotMessage(fluxerClient, targetEndpoint.channelId, params);
+    } catch (e) {
+      if (params.message_reference && isUnknownMessage(e)) {
+        const { message_reference, ...rest } = params;
+        params = rest;
+        continue;
+      }
+      if (params.poll && !strippedEmoji && isEmojiRejected(e)) {
+        strippedEmoji = true;
+        params = { ...params, poll: stripFluxerPollEmojis(params.poll) };
+        log("FLUXER", `Retried bridge ${umsg.platform} poll ${umsg.id} without unsupported poll emoji`);
+        continue;
+      }
+      log("FLUXER", `Failed to bridge ${umsg.platform} poll ${umsg.id} into Fluxer channel ${targetEndpoint.channelId}`, e);
+      throw e;
+    }
+  }
+
+  if (!sent) {
+    throw new Error(`Failed to bridge ${umsg.platform} poll ${umsg.id} into Fluxer channel ${targetEndpoint.channelId}`);
+  }
+
+  try {
+    await maybePublishFluxerMessage(fluxerClient, targetEndpoint, sent.id);
+  } catch {}
+
+  log("DEBUG", `Pipeline bridged poll ${umsg.platform}Id=${umsg.id} fluxerId=${sent.id} endpoint=${targetEndpoint.id}`);
+  return sent;
+}
 
 export async function sendToTarget(umsg, targetEndpoint, render, ctx, relayMeta) {
   if (targetEndpoint.webhookId) {
@@ -97,6 +239,7 @@ export async function sendEarlyBridge(umsg, targetEndpoint, earlyRender, ctx) {
 }
 
 async function sendToDiscordEndpoint(umsg, targetEndpoint, render, ctx, relayMeta) {
+  if (render.poll && !render.editMessageId) return await sendDiscordPoll(umsg, targetEndpoint, render, ctx);
   if (!targetEndpoint.webhookId) {
     log("DEBUG", `Pipeline skip target endpoint=${targetEndpoint.id} reason=noDiscordWebhook`);
     return null;
@@ -122,6 +265,19 @@ async function sendToDiscordEndpoint(umsg, targetEndpoint, render, ctx, relayMet
 
   const cloudFiles = render.attachmentUploads?.length ? render.attachmentUploads : null;
 
+  const sendPayload = extra => ({
+    content: render.content,
+    embeds: render.embeds,
+    username: render.username,
+    avatarURL: render.avatarURL,
+    files: cloudFiles ? [] : render.files,
+    allowedMentions: render.allowedMentions,
+    flags: render.flags,
+    ...(threadId ? { threadId } : {}),
+    ...(cloudFiles ? { attachments: cloudFiles } : {}),
+    ...extra,
+  });
+
   let sent;
   try {
     if (render.editMessageId) {
@@ -139,30 +295,10 @@ async function sendToDiscordEndpoint(umsg, targetEndpoint, render, ctx, relayMet
         try {
           await webhook.deleteMessage(render.editMessageId, threadId ?? undefined);
         } catch {}
-        sent = await webhook.send({
-          content: render.content,
-          embeds: render.embeds,
-          username: render.username,
-          avatarURL: render.avatarURL,
-          files: cloudFiles ? [] : render.files,
-          allowedMentions: render.allowedMentions,
-          flags: render.flags,
-          ...(threadId ? { threadId } : {}),
-          ...(cloudFiles ? { attachments: cloudFiles } : {}),
-        });
+        sent = await webhook.send(sendPayload());
       }
     } else {
-      sent = await webhook.send({
-        content: render.content,
-        embeds: render.embeds,
-        username: render.username,
-        avatarURL: render.avatarURL,
-        files: cloudFiles ? [] : render.files,
-        allowedMentions: render.allowedMentions,
-        flags: render.flags,
-        ...(threadId ? { threadId } : {}),
-        ...(cloudFiles ? { attachments: cloudFiles } : {}),
-      });
+      sent = await webhook.send(sendPayload());
     }
   } catch (e) {
     log("DISCORD", `Failed to bridge ${umsg.platform} message ${umsg.id} into Discord channel ${targetEndpoint.channelId}`, e);
@@ -216,6 +352,7 @@ async function ensureFluxerWebhook(targetEndpoint, fluxerClient) {
 }
 
 async function sendToFluxerEndpoint(umsg, targetEndpoint, render, relayMeta) {
+  if (render.poll && !render.editMessageId) return await sendFluxerPoll(umsg, targetEndpoint, render);
   const fluxerClient = resolveFluxerClient(targetEndpoint.instanceId);
 
   if (!targetEndpoint.webhookId) {
@@ -269,7 +406,7 @@ async function sendToFluxerEndpoint(umsg, targetEndpoint, render, relayMeta) {
       }
       sent = { id: render.editMessageId };
     } else {
-      sent = await sendFluxerWebhook(targetEndpoint.webhookId, targetEndpoint.webhookToken, fluxerClient, {
+      let params = {
         content: render.content,
         username: render.username,
         avatar_url: render.avatarURL,
@@ -280,31 +417,26 @@ async function sendToFluxerEndpoint(umsg, targetEndpoint, render, relayMeta) {
         flags: render.flags,
         channelId: targetEndpoint.channelId,
         ...(targetEndpoint.kind === "thread" ? { threadId: targetEndpoint.channelId } : {}),
-      });
+      };
+      for (let attempt = 0; attempt < 3 && !sent; attempt++) {
+        try {
+          sent = await sendFluxerWebhook(targetEndpoint.webhookId, targetEndpoint.webhookToken, fluxerClient, params);
+        } catch (e) {
+          if (params.message_reference && (e?.code === "UNKNOWN_MESSAGE" || e?.code === "MESSAGE_NOT_FOUND")) {
+            log("DEBUG", `Pipeline retry without message_reference ${umsg.platform} message ${umsg.id} endpoint=${targetEndpoint.id}`);
+            const { message_reference, ...rest } = params;
+            params = rest;
+            continue;
+          }
+          log("FLUXER", `Failed to bridge ${umsg.platform} message ${umsg.id} into Fluxer channel ${targetEndpoint.channelId}`, e);
+          return null;
+        }
+      }
+      if (!sent) return null;
     }
   } catch (e) {
-    if (render.messageReferenceOption && (e?.code === "UNKNOWN_MESSAGE" || e?.code === "MESSAGE_NOT_FOUND")) {
-      log("DEBUG", `Pipeline retry without message_reference ${umsg.platform} message ${umsg.id} endpoint=${targetEndpoint.id}`);
-      try {
-        sent = await sendFluxerWebhook(targetEndpoint.webhookId, targetEndpoint.webhookToken, fluxerClient, {
-          content: render.content,
-          username: render.username,
-          avatar_url: render.avatarURL,
-          embeds: render.embeds,
-          files: render.files,
-          allowed_mentions: render.allowedMentions,
-          flags: render.flags,
-          channelId: targetEndpoint.channelId,
-          ...(targetEndpoint.kind === "thread" ? { threadId: targetEndpoint.channelId } : {}),
-        });
-      } catch (e2) {
-        log("FLUXER", `Failed to bridge ${umsg.platform} message ${umsg.id} into Fluxer channel ${targetEndpoint.channelId}`, e2);
-        return null;
-      }
-    } else {
-      log("FLUXER", `Failed to bridge ${umsg.platform} message ${umsg.id} into Fluxer channel ${targetEndpoint.channelId}`, e);
-      return null;
-    }
+    log("FLUXER", `Failed to bridge ${umsg.platform} message ${umsg.id} into Fluxer channel ${targetEndpoint.channelId}`, e);
+    return null;
   }
 
   recordRelay(targetEndpoint.id, targetEndpoint.webhookId, relayMeta.linkGroup, relayMeta.sourceGroupId ?? null);

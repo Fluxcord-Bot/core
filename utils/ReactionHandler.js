@@ -43,7 +43,7 @@ async function getFluxEmojiMeta(emojiId, fluxerClient) {
  * @param {string} tempGuildId
  * @param {string | null} emojiName
  */
-async function mirrorDiscordEmojiToFluxer(discordEmojiId, animated, fluxerClient, targetFluxerGuildId, tempGuildId, emojiName) {
+export async function mirrorDiscordEmojiToFluxer(discordEmojiId, animated, fluxerClient, targetFluxerGuildId, tempGuildId, emojiName) {
   if (isFluxerEmojiRateLimited()) return null;
   if (emojiName) {
     try {
@@ -76,7 +76,7 @@ async function mirrorDiscordEmojiToFluxer(discordEmojiId, animated, fluxerClient
  * @param {string} targetDiscordGuildId
  * @param {string | null} emojiName
  */
-async function mirrorFluxerEmojiToDiscord(
+export async function mirrorFluxerEmojiToDiscord(
   fluxerEmojiId,
   animated,
   discordClient,
