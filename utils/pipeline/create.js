@@ -35,7 +35,11 @@ export async function handleCreate(umsg, options = {}) {
     return;
   }
 
-  if (umsg.platform === "discord" && umsg.type === MessageType.ChatInputCommand && umsg.raw.flags?.has?.("Loading")) {
+  if (
+    umsg.platform === "discord" &&
+    (umsg.type === MessageType.ChatInputCommand || umsg.type === MessageType.ContextMenuCommand) &&
+    umsg.raw.flags?.has?.("Loading")
+  ) {
     log("DEBUG", `Create defer id=${umsg.id} reason=loadingInteraction`);
     setTimeout(async () => {
       try {
@@ -151,6 +155,8 @@ export async function handleCreate(umsg, options = {}) {
     bridgeContent?.messageData?.messageId
   ) {
     refMessageId = bridgeContent.messageData.messageId;
+  } else if (umsg.platform === "discord" && umsg.raw?.interactionMetadata?.targetMessageId) {
+    refMessageId = umsg.raw.interactionMetadata.targetMessageId;
   }
   if (refMessageId) {
     refMessage =

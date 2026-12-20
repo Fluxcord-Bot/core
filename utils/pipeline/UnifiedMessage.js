@@ -3,7 +3,7 @@ import { Message as FluxerMessage, PartialMessage as FluxerPartialMessage } from
 import { isDiscordSpoilerAttachment, isFluxerSpoilerAttachment } from "../SpoilerAttachments.js";
 import { normalizeFluxerPoll, normalizeDiscordPoll } from "./polls.js";
 
-export const DISCORD_SKIP_TYPES = new Set([4, 5, 6, 18, 21, 22, 23, 24]);
+export const DISCORD_SKIP_TYPES = new Set([4, 5, 6, 18, 21, 22, 24]);
 
 const FLUXER_SKIP_TYPES = new Set([4, 5, 6, 18, 21]);
 

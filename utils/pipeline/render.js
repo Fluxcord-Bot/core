@@ -240,9 +240,13 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
   if (umsg.platform === "discord") {
     const interactingUser = umsg.raw?.interactionMetadata?.user;
     if (interactingUser) {
-      parts.push(
-        `${headerPrefix} ${indicatorPrefix("discord", nameIndicator)}@${interactingUser.tag} used \`/${umsg.raw?.interaction?.commandName}\`\n`
-      );
+      const commandName = umsg.raw?.interaction?.commandName;
+      const commandLabel = commandName
+        ? umsg.type === MessageType.ContextMenuCommand
+          ? `\`${commandName}\``
+          : `\`/${commandName}\``
+        : "a command";
+      parts.push(`${headerPrefix} ${indicatorPrefix("discord", nameIndicator)}@${interactingUser.tag} used ${commandLabel}\n`);
     }
     if (umsg.raw?.flags?.has?.(MessageFlags.IsComponentsV2)) parts.push("*Components V2 message*");
   }
