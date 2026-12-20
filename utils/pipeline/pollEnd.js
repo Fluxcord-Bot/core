@@ -30,11 +30,9 @@ function isEndedPollGroup(linkGroup) {
 }
 
 function isSelfAuthored(umsg) {
-  const selfIds = [
-    umsg.client?.user?.id,
-    umsg.ctx?.discordClient?.user?.id,
-    umsg.ctx?.defaultFluxerClient?.user?.id,
-  ].filter(Boolean);
+  const selfIds = [umsg.client?.user?.id, umsg.ctx?.discordClient?.user?.id, umsg.ctx?.defaultFluxerClient?.user?.id].filter(
+    Boolean
+  );
   return Boolean(umsg.author?.id && selfIds.includes(umsg.author.id));
 }
 
@@ -104,31 +102,58 @@ function resultsFromEmbed(umsg) {
   };
 }
 
-function formatResults(poll, sourcePlatform) {
-  const lines = [`**Poll results: ${poll.question || "Poll"}**`];
-  if (poll.answers.length === 0) {
-    lines.push(poll.total > 0 ? "No single winner." : "No votes were cast.");
-  } else {
-    for (const answer of poll.answers) {
-      const percent = poll.total > 0 ? Math.round((answer.count / poll.total) * 100) : 0;
-      lines.push(
-        `- ${answer.text || "?"} - ${answer.count} ${answer.count === 1 ? "vote" : "votes"} (${percent}%)`
-      );
-    }
-    if (poll.total > 0) {
-      const max = Math.max(...poll.answers.map(answer => answer.count));
-      const winners = poll.answers.filter(answer => answer.count === max);
-      const detail = winners
-        .map(answer => `${answer.text || "?"} (${Math.round((answer.count / poll.total) * 100)}%)`)
-        .join(", ");
-      lines.push(`-# ${winners.length > 1 ? "Tie" : "Winner"}: ${detail}`);
-    } else {
-      lines.push("-# No votes were cast.");
+function mergePollResults(results) {
+  const answers = new Map();
+  let question = "";
+  let total = 0;
+  let anonymous = false;
+  for (const poll of results) {
+    if (!poll) continue;
+    if (!question && poll.question) question = poll.question;
+    total += Number(poll.total) || 0;
+    anonymous = anonymous || Boolean(poll.anonymous);
+    for (const answer of poll.answers ?? []) {
+      const text = answer.text || "?";
+      const merged = answers.get(text) ?? { text, count: 0 };
+      merged.count += Number(answer.count) || 0;
+      answers.set(text, merged);
     }
   }
-  lines.push(
-    `-# ${poll.anonymous ? "Anonymous poll · " : ""}Results from ${sourcePlatform === "fluxer" ? "Fluxer" : "Discord"}`
-  );
+  return { question, answers: [...answers.values()], total, anonymous };
+}
+
+function channelKey(endpoint) {
+  return `${endpoint.platform}:${endpoint.instanceId ?? "default"}:${endpoint.channelId}`;
+}
+
+function instanceLabel(platform, instanceId) {
+  if (platform === "fluxer") return `Fluxer (${instanceId ?? "default"})`;
+  if (platform === "discord") return "Discord";
+  return "bridged polls";
+}
+
+function formatResults(poll, sourceLabel) {
+  const lines = [`**Poll results: ${poll.question || "Poll"}**`];
+  const total = Number(poll.total) || 0;
+  const totalLabel = `${total} total ${total === 1 ? "vote" : "votes"}`;
+
+  if (total === 0) {
+    lines.push("-# No votes were cast.");
+  } else if (poll.answers.length === 0) {
+    lines.push(`-# ${totalLabel} · no answer breakdown available`);
+  } else {
+    const max = Math.max(...poll.answers.map(answer => answer.count), 1);
+    const barBlocks = 50;
+    for (const answer of poll.answers) {
+      const percent = Math.round((answer.count / total) * 100);
+      const filled = answer.count > 0 ? Math.max(1, Math.round((answer.count / max) * barBlocks)) : 0;
+      const bar = `\`${"█".repeat(filled)}${"░".repeat(barBlocks - filled)}\``;
+      lines.push(`${answer.text || "?"} - ${answer.count} ${answer.count === 1 ? "vote" : "votes"} (${percent}%)\n${bar}`);
+    }
+    lines.push(`-# ${totalLabel}`);
+  }
+
+  lines.push(`-# ${poll.anonymous ? "Anonymous poll · " : ""}Results from ${sourceLabel || "bridged polls"}`);
   return lines.join("\n");
 }
 
@@ -169,14 +194,24 @@ export async function endLinkedPolls(umsg) {
   if (!refMessageId) return;
 
   const pollResults = (await fetchPollResults(umsg, refMessageId).catch(() => null)) ?? resultsFromEmbed(umsg);
-  const summary = pollResults ? formatResults(pollResults, umsg.platform) : null;
-  const summarized = new Set();
-  const reverseSummarized = new Set();
 
   const rows = await MessageLink.findAll({ where: { messageId: refMessageId }, include: ["endpoint"] });
-  const sourceRows = rows.filter(
-    row => row.endpoint?.platform === umsg.platform && row.endpoint?.channelId === umsg.channelId
-  );
+  const sourceRows = rows.filter(row => row.endpoint?.platform === umsg.platform && row.endpoint?.channelId === umsg.channelId);
+
+  const resultsByChannel = new Map();
+  const recordResults = (endpoint, results, replyToMessageId) => {
+    if (!endpoint || !results) return;
+    const key = channelKey(endpoint);
+    if (resultsByChannel.has(key)) return;
+    resultsByChannel.set(key, {
+      endpoint,
+      results,
+      replyToMessageId,
+      label: instanceLabel(endpoint.platform, endpoint.instanceId),
+    });
+  };
+
+  recordResults(sourceRows[0]?.endpoint, pollResults, refMessageId);
 
   for (const sourceRow of sourceRows) {
     if (isEndedPollGroup(sourceRow.linkGroup)) continue;
@@ -184,7 +219,8 @@ export async function endLinkedPolls(umsg) {
     const siblings = await MessageLink.findAll({ where: { linkGroup: sourceRow.linkGroup }, include: ["endpoint"] });
     for (const sibling of siblings) {
       const endpoint = sibling.endpoint;
-      if (!endpoint || endpoint.id === sourceRow.endpointId || !sibling.messageId) continue;
+      if (!endpoint || !sibling.messageId) continue;
+      if (endpoint.platform === umsg.platform && endpoint.channelId === umsg.channelId) continue;
       let siblingResults = null;
       try {
         if (endpoint.platform === "fluxer") {
@@ -211,31 +247,23 @@ export async function endLinkedPolls(umsg) {
         siblingResults = await fetchEndpointPollResults(umsg, endpoint, sibling.messageId).catch(() => null);
       }
 
-      if (summary) {
-        const key = `${endpoint.platform}:${endpoint.channelId}`;
-        if (!summarized.has(key)) {
-          summarized.add(key);
-          try {
-            await sendSummary(umsg, endpoint, summary, sibling.messageId);
-            log("DEBUG", `Poll results relayed source=${umsg.id} endpoint=${endpoint.id}`);
-          } catch (e) {
-            log("DEBUG", `Poll results relay skipped source=${umsg.id} endpoint=${endpoint.id}`, e);
-          }
-        }
-      }
+      recordResults(endpoint, siblingResults, sibling.messageId);
+    }
+  }
 
-      if (siblingResults && sourceRow.endpoint) {
-        const revKey = `${sourceRow.endpoint.platform}:${sourceRow.endpoint.channelId}:${endpoint.platform}:${endpoint.channelId}`;
-        if (!reverseSummarized.has(revKey)) {
-          reverseSummarized.add(revKey);
-          try {
-            await sendSummary(umsg, sourceRow.endpoint, formatResults(siblingResults, endpoint.platform), refMessageId);
-            log("DEBUG", `Poll sibling results relayed source=${umsg.id} sibling=${sibling.messageId} to=${sourceRow.endpoint.id}`);
-          } catch (e) {
-            log("DEBUG", `Poll sibling results relay skipped source=${umsg.id} sibling=${sibling.messageId} to=${sourceRow.endpoint.id}`, e);
-          }
-        }
-      }
+  const entries = [...resultsByChannel.values()];
+  if (entries.length === 0) return;
+
+  const merged = mergePollResults(entries.map(entry => entry.results));
+  const labels = [...new Set(entries.map(entry => entry.label))].join(", ");
+  const content = formatResults(merged, labels);
+
+  for (const entry of entries) {
+    try {
+      await sendSummary(umsg, entry.endpoint, content, entry.replyToMessageId);
+      log("DEBUG", `Poll results relayed source=${umsg.id} endpoint=${entry.endpoint.id}`);
+    } catch (e) {
+      log("DEBUG", `Poll results relay skipped source=${umsg.id} endpoint=${entry.endpoint.id}`, e);
     }
   }
 }
