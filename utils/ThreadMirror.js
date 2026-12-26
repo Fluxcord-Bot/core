@@ -21,6 +21,7 @@ import { withFluxerRateLimit } from "./FluxerRateLimit.js";
 import { newLinkGroup } from "./Bridging.js";
 import { getFluxerClient } from "./FluxerClients.js";
 import { isBridgeToggleEnabled } from "./BridgeToggle.js";
+import { checkDiscordAutoMod } from "./DiscordAutoMod.js";
 
 const MAX_POST_TAGS = 5;
 const MAX_FORUM_TAGS = 20;
@@ -865,6 +866,30 @@ async function mirrorDiscordThreadToDiscord(thread, parentEndpoint, targetParent
     moderatedTags = tags.filter(t => t.moderated).map(t => t.id);
   } catch {}
 
+  // TOOOOOODO: Remove this once Fluxer has native atuomod
+  const automod = await checkDiscordAutoMod(
+    {
+      platform: "discord",
+      guildId: parentEndpoint.guildId,
+      author: headMessage?.author ? { id: headMessage.author.id } : null,
+      webhookId: headMessage?.webhookId ?? null,
+      client: discordClient,
+    },
+    targetParentEndpoint,
+    {
+      content: [thread.name, headContent].filter(Boolean).join("\n"),
+      embeds: headInlined ? headEmbeds : [],
+    },
+    discordClient
+  );
+  if (automod.blocked) {
+    log(
+      "BRIDGE",
+      `Blocked mirrored Discord post ${thread.id} to Discord endpoint ${targetParentEndpoint.id} (AutoMod rule: ${automod.ruleName}, reason: ${automod.reason})`
+    );
+    return made;
+  }
+
   let resolveSelfCreate;
   markSelfCreate(
     `discord:${targetParentEndpoint.channelId}`,
@@ -1435,6 +1460,31 @@ async function mirrorFluxerThreadToDiscord(thread, parentEndpoint, discordParent
       }
       const headGone = !headContent && headFiles.length === 0 && headEmbeds.length === 0;
       if (headGone) headContent = "-# Deleted message";
+      // TOOOOOODO: Remove this once Fluxer has native atuomod
+      const automod = await checkDiscordAutoMod(
+        {
+          platform: "fluxer",
+          instanceId: instanceIdFor,
+          guildId: parentEndpoint.guildId,
+          author: headMessage?.author ? { id: headMessage.author.id } : null,
+          webhookId: headMessage?.webhookId ?? null,
+          client: fluxerClient,
+        },
+        discordParentEndpoint,
+        {
+          content: [thread.name, headContent].filter(Boolean).join("\n"),
+          embeds: headInlined ? headEmbeds : [],
+        },
+        discordClient
+      );
+      if (automod.blocked) {
+        resolveSelfCreate(null);
+        log(
+          "BRIDGE",
+          `Blocked mirrored Fluxer post ${thread.id} to Discord endpoint ${discordParentEndpoint.id} (AutoMod rule: ${automod.ruleName}, reason: ${automod.reason})`
+        );
+        return made;
+      }
       const webhook = await discordClient.fetchWebhook(discordParentEndpoint.webhookId, discordParentEndpoint.webhookToken);
       let headAttachmentUploads = null;
       if (headInlined && headFiles.length > 0) {

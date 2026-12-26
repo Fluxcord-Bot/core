@@ -1,5 +1,7 @@
 import { MessageLink } from "../../db/index.js";
+import { Op } from "sequelize";
 import { recordRelay, getRelay, ensureLink } from "../Bridging.js";
+import { checkDiscordAutoMod } from "../DiscordAutoMod.js";
 import { log } from "../Logger.js";
 import { collectTargets, channelEndpoints, linkedGroupIds } from "./targets.js";
 import { sendToTarget } from "./send.js";
@@ -73,7 +75,23 @@ export async function propagateRelayEcho(umsg, relayEndpoint, relay, ctx) {
         return;
       }
 
-      const sent = await sendToTarget(umsg, entry.endpoints[0], await renderPlain(umsg, entry.endpoints[0]), ctx, {
+      const render = await renderPlain(umsg, entry.endpoints[0]);
+      // TOOOOOODO: Remove this once Fluxer has native atuomod
+      if (entry.endpoints[0].platform === "discord") {
+        const automod = await checkDiscordAutoMod(umsg, entry.endpoints[0], render, ctx.discordClient);
+        if (automod.blocked) {
+          log(
+            "BRIDGE",
+            `Blocked relay echo of ${umsg.platform} message ${umsg.id} to Discord endpoint ${entry.endpoints[0].id} (AutoMod rule: ${automod.ruleName}, reason: ${automod.reason})`
+          );
+          await MessageLink.destroy({
+            where: { linkGroup, endpointId: { [Op.in]: entry.endpoints.map(e => e.id) } },
+          }).catch(() => {});
+          return;
+        }
+      }
+
+      const sent = await sendToTarget(umsg, entry.endpoints[0], render, ctx, {
         linkGroup,
         sourceGroupId,
         endpoints: entry.endpoints,

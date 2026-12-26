@@ -1,6 +1,7 @@
 import { PermissionFlagsBits } from "discord.js";
 import { Client, PermissionFlags } from "@fluxerjs/core";
 import DefaultConfig from "./ConfigHandler.js";
+import { instanceIdOfClient } from "./FluxerClients.js";
 
 /**
  * @param {string} guildId
@@ -56,6 +57,69 @@ export async function checkPingPerms(guildId, userId, client) {
   if (!member) return false;
 
   return member.permissions.has(client instanceof Client ? PermissionFlags.MentionEveryone : PermissionFlagsBits.MentionEveryone);
+}
+
+// TOOOOOODO: Remove this once Fluxer has native atuomod
+const AUTOMOD_BYPASS_CACHE_TTL_MS = 60 * 1000;
+const AUTOMOD_BYPASS_CACHE_MAX = 2000;
+const autoModBypassCache = new Map();
+const clientIds = new WeakMap();
+let nextClientId = 1;
+
+function getClientCacheId(client) {
+  const registered = instanceIdOfClient(client);
+  if (registered) return registered;
+  let id = clientIds.get(client);
+  if (!id) {
+    id = `anon-${nextClientId++}`;
+    clientIds.set(client, id);
+  }
+  return id;
+}
+
+/**
+ * @param {string} guildId
+ * @param {string} userId
+ * @param {import('@fluxerjs/core').Client | import('discord.js').Client} client
+ */
+export async function checkAutoModBypassPerms(guildId, userId, client) {
+  if (!guildId || !userId || !client) return false;
+  if (DefaultConfig.AdminAccountIds.includes(userId)) return true;
+
+  const isFluxer = client instanceof Client;
+  const cacheKey = isFluxer
+    ? `fluxer:${getClientCacheId(client)}:${guildId}:${userId}`
+    : `discord:${guildId}:${userId}`;
+  const cached = autoModBypassCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < AUTOMOD_BYPASS_CACHE_TTL_MS) {
+    return cached.value;
+  }
+
+  let guild;
+  try {
+    guild = await client.guilds.fetch(guildId);
+  } catch {
+    return false;
+  }
+  if (!guild) return false;
+
+  let member;
+  try {
+    member = isFluxer ? await guild.fetchMember(userId) : await guild.members.fetch(userId);
+  } catch {
+    return false;
+  }
+  if (!member) return false;
+
+  const value = isFluxer
+    ? member.permissions.has(PermissionFlags.Administrator) || member.permissions.has(PermissionFlags.ManageGuild)
+    : member.permissions.has(PermissionFlagsBits.Administrator) || member.permissions.has(PermissionFlagsBits.ManageGuild);
+
+  if (autoModBypassCache.size >= AUTOMOD_BYPASS_CACHE_MAX && !autoModBypassCache.has(cacheKey)) {
+    autoModBypassCache.delete(autoModBypassCache.keys().next().value);
+  }
+  autoModBypassCache.set(cacheKey, { value, fetchedAt: Date.now() });
+  return value;
 }
 
 /**

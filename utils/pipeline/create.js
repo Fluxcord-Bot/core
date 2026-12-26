@@ -1,4 +1,5 @@
 import { MessageLink, BridgeEndpoint } from "../../db/index.js";
+import { Op } from "sequelize";
 import { MessageType } from "discord.js";
 import { sendErrorMessage } from "../SendErrorMessage.js";
 import { findEndpoints, newLinkGroup, ensureLink, isDeletedGroup } from "../Bridging.js";
@@ -21,6 +22,7 @@ import { resolveFluxerClient } from "../FluxerClients.js";
 import { attemptParseBridgedMessage } from "../MessageContentParser.js";
 import { endLinkedPolls, isPollResult } from "./pollEnd.js";
 import { pipelineCreate } from "./adapters.js";
+import { checkDiscordAutoMod } from "../DiscordAutoMod.js";
 
 export async function handleCreate(umsg, options = {}) {
   if (umsg.guildId == null) return;
@@ -244,6 +246,21 @@ export async function handleCreate(umsg, options = {}) {
         bridgeContent,
         ctx: umsg.ctx,
       });
+
+      // TOOOOOODO: Remove this once Fluxer has native atuomod
+      if (targetEndpoint.platform === "discord") {
+        const automod = await checkDiscordAutoMod(umsg, targetEndpoint, render, umsg.ctx.discordClient);
+        if (automod.blocked) {
+          log(
+            "BRIDGE",
+            `Blocked ${umsg.platform} message ${umsg.id} from bridging to Discord endpoint ${targetEndpoint.id} (AutoMod rule: ${automod.ruleName}, reason: ${automod.reason})`
+          );
+          await MessageLink.destroy({
+            where: { linkGroup, endpointId: { [Op.in]: entry.endpoints.map(e => e.id) } },
+          }).catch(() => {});
+          continue;
+        }
+      }
 
       if (emojiCount >= 3 && !umsg.poll && !earlyDone && !isFluxerRateLimited(`webhook:${targetEndpoint.webhookId}`)) {
         const earlyRender = await renderEarlyBridge(umsg, targetEndpoint, {
