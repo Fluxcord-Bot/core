@@ -27,8 +27,8 @@ import { buildPollCreate } from "./polls.js";
 import Config from "../ConfigHandler.js";
 import { log } from "../Logger.js";
 
-export const DISCORD_MAX_ATTACHMENT_SIZE = 24999900;
-export const FLUXER_MAX_ATTACHMENT_SIZE = 19999000;
+export const DISCORD_MAX_ATTACHMENT_SIZE = 20971520;
+export const FLUXER_MAX_ATTACHMENT_SIZE = 52428800;
 
 function sourceIsWebhook(umsg) {
   return Boolean(umsg.webhookId);
@@ -265,7 +265,7 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
   }
 
   const maxAttachmentSize = targetPlatform === "discord" ? DISCORD_MAX_ATTACHMENT_SIZE : FLUXER_MAX_ATTACHMENT_SIZE;
-  const overLimitLabel = targetPlatform === "discord" ? "over 25mb" : "over 20mb";
+  const overLimitLabel = targetPlatform === "discord" ? "over 20mb" : "over 50mb";
 
   const okAttachments = umsg.attachments.filter(a => a.size <= maxAttachmentSize);
   const overAttachments = umsg.attachments.filter(a => a.size > maxAttachmentSize);
