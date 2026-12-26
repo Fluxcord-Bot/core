@@ -17,7 +17,7 @@ import { cloudUploadAttachments } from "../CloudUpload.js";
 import { checkEmbedPerms, checkPingPerms } from "../CheckManageServerPerms.js";
 import { isBridgeToggleEnabled } from "../BridgeToggle.js";
 import { resolveNameIndicator, indicatorPrefix, withIndicator } from "../NameIndicator.js";
-import { getFluxerMediaBaseUrl } from "../GetFluxerUrls.js";
+import { getFluxerMediaBaseUrl, getFluxerMaxAttachmentSize, DEFAULT_FLUXER_MAX_BOT_ATTACHMENT_SIZE } from "../GetFluxerUrls.js";
 import { getFluxerInstanceConfig } from "../ConfigHandler.js";
 import { resolveFluxerClient } from "../FluxerClients.js";
 import { isDiscordSpoilerAttachment, toDiscordSpoilerFilename, SPOILER_ATTACHMENT_FLAG } from "../SpoilerAttachments.js";
@@ -28,7 +28,19 @@ import Config from "../ConfigHandler.js";
 import { log } from "../Logger.js";
 
 export const DISCORD_MAX_ATTACHMENT_SIZE = 20971520;
-export const FLUXER_MAX_ATTACHMENT_SIZE = 52428800;
+export const FLUXER_MAX_ATTACHMENT_SIZE = DEFAULT_FLUXER_MAX_BOT_ATTACHMENT_SIZE;
+
+export async function getMaxAttachmentSize(targetPlatform, instanceId) {
+  if (targetPlatform === "discord") return DISCORD_MAX_ATTACHMENT_SIZE;
+  return await getFluxerMaxAttachmentSize(instanceId);
+}
+
+export function formatOverLimitLabel(maxBytes) {
+  const mib = maxBytes / (1024 * 1024);
+  if (Number.isInteger(mib)) return `over ${mib}mb`;
+  if (mib >= 1) return `over ${Number(mib.toFixed(1))}mb`;
+  return `over ${Math.max(1, Math.round(maxBytes / 1024))}kb`;
+}
 
 function sourceIsWebhook(umsg) {
   return Boolean(umsg.webhookId);
@@ -264,8 +276,8 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
     parts.push(`*${indicatorPrefix(umsg.platform, nameIndicator)}@${sourceAuthorTag(umsg)} joined the bridged ${joinedWhat}*`);
   }
 
-  const maxAttachmentSize = targetPlatform === "discord" ? DISCORD_MAX_ATTACHMENT_SIZE : FLUXER_MAX_ATTACHMENT_SIZE;
-  const overLimitLabel = targetPlatform === "discord" ? "over 20mb" : "over 50mb";
+  const maxAttachmentSize = await getMaxAttachmentSize(targetPlatform, targetEndpoint.instanceId);
+  const overLimitLabel = formatOverLimitLabel(maxAttachmentSize);
 
   const okAttachments = umsg.attachments.filter(a => a.size <= maxAttachmentSize);
   const overAttachments = umsg.attachments.filter(a => a.size > maxAttachmentSize);
@@ -439,7 +451,7 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
 }
 
 export async function renderPlain(umsg, targetEndpoint) {
-  const maxAttachmentSize = targetEndpoint.platform === "discord" ? DISCORD_MAX_ATTACHMENT_SIZE : FLUXER_MAX_ATTACHMENT_SIZE;
+  const maxAttachmentSize = await getMaxAttachmentSize(targetEndpoint.platform, targetEndpoint.instanceId);
   const files = umsg.attachments
     .filter(a => a.size <= maxAttachmentSize)
     .map(a =>
