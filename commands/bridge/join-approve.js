@@ -3,6 +3,7 @@ import { BridgeEndpoint } from "../../db/index.js";
 import { attachChannelToGroup } from "../../utils/SetupHelper.js";
 import { mirrorTopicFromEndpoint } from "../../utils/TopicMirror.js";
 import { resolveFluxerClient } from "../../utils/FluxerClients.js";
+import { resolveNameIndicator, indicatorPrefix } from "../../utils/NameIndicator.js";
 import changeBotBio from "../../utils/ChangeBotBio.js";
 import Config from "../../utils/ConfigHandler.js";
 
@@ -62,11 +63,12 @@ const command = {
     const otherEndpoints = await BridgeEndpoint.findAll({
       where: { groupId: request.groupId, kind: "channel" },
     });
-    const platformPrefix = request.platform === "fluxer" ? "[F]" : "[D]";
-    const joinNotice = `*${platformPrefix} ${request.guildName} #**${request.channelName}** joined this bridge group*`;
     for (const other of otherEndpoints) {
       if (other.id === endpoint.id) continue;
       try {
+        const indicator = await resolveNameIndicator(other.guildId, request.guildId);
+        const prefix = indicatorPrefix(request.platform, indicator);
+        const joinNotice = `*${prefix}${request.guildName} #**${request.channelName}** joined this bridge group*`;
         const otherClient = other.platform === "fluxer" ? resolveFluxerClient(other.instanceId ?? "default") : discordClient;
         const otherChannel = await otherClient.channels.fetch(other.channelId);
         await otherChannel.send(joinNotice);
