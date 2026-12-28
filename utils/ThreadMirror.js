@@ -21,6 +21,8 @@ import { withFluxerRateLimit } from "./FluxerRateLimit.js";
 import { newLinkGroup } from "./Bridging.js";
 import { getFluxerClient } from "./FluxerClients.js";
 import { isBridgeToggleEnabled } from "./BridgeToggle.js";
+import { checkDiscordAutoMod } from "./DiscordAutoMod.js";
+import { getMaxAttachmentSize, formatOverLimitLabel } from "./pipeline/render.js";
 
 const MAX_POST_TAGS = 5;
 const MAX_FORUM_TAGS = 20;
@@ -51,7 +53,6 @@ function releasePendingMirror(claim) {
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const MAX_POST_ATTACHMENT_SIZE = 24999900;
 const STARTER_FETCH_ATTEMPTS = 8;
 const STARTER_FETCH_DELAY_MS = 400;
 
@@ -575,11 +576,12 @@ async function mirrorFluxerThreadToFluxer(thread, parentEndpoint, targetParentEn
       headAvatarUrl = dstClient.user?.avatarURL?.() ?? undefined;
       headAuthorId = dstClient.user?.id ?? headAuthorId;
     } else {
+      const maxAttachmentSize = await getMaxAttachmentSize("fluxer", targetParentEndpoint.instanceId);
       const overSized = [];
       const unforwardable = [];
       for (const a of headAttachments(headMessage)) {
         const url = attachmentUrls(a)[0];
-        if ((a.size ?? 0) >= MAX_POST_ATTACHMENT_SIZE) {
+        if ((a.size ?? 0) > maxAttachmentSize) {
           overSized.push(attachmentLink(a));
           continue;
         }
@@ -594,7 +596,7 @@ async function mirrorFluxerThreadToFluxer(thread, parentEndpoint, targetParentEn
           description: a.description ?? undefined,
         });
       }
-      if (overSized.length > 0) headContent += `-# has attachments over 25mb: ${overSized.join(" ")}`;
+      if (overSized.length > 0) headContent += `-# has attachments ${formatOverLimitLabel(maxAttachmentSize)}: ${overSized.join(" ")}`;
       if (unforwardable.length > 0)
         headContent += (headContent ? "\n" : "") + `-# could not forward attachments: ${unforwardable.join(" ")}`;
       headEmbeds = (headMessage.embeds ?? []).filter(x => !isPlatformPreviewEmbed(x, headMessage.content ?? ""));
@@ -811,10 +813,11 @@ async function mirrorDiscordThreadToDiscord(thread, parentEndpoint, targetParent
       headAvatarUrl = discordClient.user?.displayAvatarURL?.() ?? undefined;
       headAuthorId = discordClient.user?.id ?? headAuthorId;
     } else {
+      const maxAttachmentSize = await getMaxAttachmentSize("discord");
       const overSized = [];
       for (const a of headMessage.attachments?.values() ?? []) {
         const url = a.url ?? a.proxyURL;
-        if (a.size >= MAX_POST_ATTACHMENT_SIZE) {
+        if ((a.size ?? 0) > maxAttachmentSize) {
           overSized.push(`[${a.name}](<${url}>)`);
           continue;
         }
@@ -829,7 +832,7 @@ async function mirrorDiscordThreadToDiscord(thread, parentEndpoint, targetParent
           description: a.description,
         });
       }
-      if (overSized.length > 0) headContent += `-# has attachments over 25mb: ${overSized.join(" ")}`;
+      if (overSized.length > 0) headContent += `-# has attachments ${formatOverLimitLabel(maxAttachmentSize)}: ${overSized.join(" ")}`;
       headEmbeds = (headMessage.embeds ?? []).filter(x => !isPlatformPreviewEmbed(x, headMessage.content ?? ""));
       if (headMessage.content) headContent += (headContent ? "\n" : "") + sanitizePings(headMessage.content);
       if (headMessage.author) {
@@ -864,6 +867,30 @@ async function mirrorDiscordThreadToDiscord(thread, parentEndpoint, targetParent
     appliedTags = tags.filter(t => !t.moderated).map(t => t.id);
     moderatedTags = tags.filter(t => t.moderated).map(t => t.id);
   } catch {}
+
+  // TOOOOOODO: Remove this once Fluxer has native atuomod
+  const automod = await checkDiscordAutoMod(
+    {
+      platform: "discord",
+      guildId: parentEndpoint.guildId,
+      author: headMessage?.author ? { id: headMessage.author.id } : null,
+      webhookId: headMessage?.webhookId ?? null,
+      client: discordClient,
+    },
+    targetParentEndpoint,
+    {
+      content: [thread.name, headContent].filter(Boolean).join("\n"),
+      embeds: headInlined ? headEmbeds : [],
+    },
+    discordClient
+  );
+  if (automod.blocked) {
+    log(
+      "BRIDGE",
+      `Blocked mirrored Discord post ${thread.id} to Discord endpoint ${targetParentEndpoint.id} (AutoMod rule: ${automod.ruleName}, reason: ${automod.reason})`
+    );
+    return made;
+  }
 
   let resolveSelfCreate;
   markSelfCreate(
@@ -1050,9 +1077,10 @@ async function mirrorDiscordThreadToFluxer(thread, parentEndpoint, fluxerParentE
               .filter(x => !isPlatformPreviewEmbed(x, headMessage.content ?? ""))
               .map(async x => await discordEmbedToFluxer(x, fluxerClient))
           );
+          const maxAttachmentSize = await getMaxAttachmentSize("fluxer", fluxerParentEndpoint.instanceId);
           const overSized = [];
           for (const a of headMessage.attachments?.values() ?? []) {
-            if (a.size >= MAX_POST_ATTACHMENT_SIZE) {
+            if ((a.size ?? 0) > maxAttachmentSize) {
               overSized.push(`[${a.name}](<${a.url ?? a.proxyURL}>)`);
               continue;
             }
@@ -1064,7 +1092,7 @@ async function mirrorDiscordThreadToFluxer(thread, parentEndpoint, fluxerParentE
             });
           }
           if (overSized.length > 0) {
-            headContent += (headContent ? "\n" : "") + `-# has attachments over 25mb: ${overSized.join(" ")}`;
+            headContent += (headContent ? "\n" : "") + `-# has attachments ${formatOverLimitLabel(maxAttachmentSize)}: ${overSized.join(" ")}`;
           }
           headInlined = Boolean(headContent || headFiles.length > 0 || headEmbeds.length > 0);
           if (headMessage.author) {
@@ -1382,12 +1410,13 @@ async function mirrorFluxerThreadToDiscord(thread, parentEndpoint, discordParent
           headAvatarUrl = discordClient.user?.displayAvatarURL?.() ?? undefined;
           headAuthorId = discordClient.user?.id ?? headAuthorId;
         } else {
+          const maxAttachmentSize = await getMaxAttachmentSize("discord");
           const files = [];
           const overSized = [];
           const downloadFailed = [];
           for (const a of headAttachments(headMessage)) {
             const name = attachmentName(a);
-            if ((a.size ?? 0) >= MAX_POST_ATTACHMENT_SIZE) {
+            if ((a.size ?? 0) > maxAttachmentSize) {
               overSized.push(attachmentLink(a));
               continue;
             }
@@ -1413,7 +1442,7 @@ async function mirrorFluxerThreadToDiscord(thread, parentEndpoint, discordParent
             headEmbeds = embeds;
           }
           if (overSized.length > 0) {
-            headContent += (headContent ? "\n" : "") + `-# has attachments over 25mb: ${overSized.join(" ")}`;
+            headContent += (headContent ? "\n" : "") + `-# has attachments ${formatOverLimitLabel(maxAttachmentSize)}: ${overSized.join(" ")}`;
           }
           if (downloadFailed.length > 0) {
             headContent += (headContent ? "\n" : "") + `-# could not forward attachments: ${downloadFailed.join(" ")}`;
@@ -1435,6 +1464,31 @@ async function mirrorFluxerThreadToDiscord(thread, parentEndpoint, discordParent
       }
       const headGone = !headContent && headFiles.length === 0 && headEmbeds.length === 0;
       if (headGone) headContent = "-# Deleted message";
+      // TOOOOOODO: Remove this once Fluxer has native atuomod
+      const automod = await checkDiscordAutoMod(
+        {
+          platform: "fluxer",
+          instanceId: instanceIdFor,
+          guildId: parentEndpoint.guildId,
+          author: headMessage?.author ? { id: headMessage.author.id } : null,
+          webhookId: headMessage?.webhookId ?? null,
+          client: fluxerClient,
+        },
+        discordParentEndpoint,
+        {
+          content: [thread.name, headContent].filter(Boolean).join("\n"),
+          embeds: headInlined ? headEmbeds : [],
+        },
+        discordClient
+      );
+      if (automod.blocked) {
+        resolveSelfCreate(null);
+        log(
+          "BRIDGE",
+          `Blocked mirrored Fluxer post ${thread.id} to Discord endpoint ${discordParentEndpoint.id} (AutoMod rule: ${automod.ruleName}, reason: ${automod.reason})`
+        );
+        return made;
+      }
       const webhook = await discordClient.fetchWebhook(discordParentEndpoint.webhookId, discordParentEndpoint.webhookToken);
       let headAttachmentUploads = null;
       if (headInlined && headFiles.length > 0) {

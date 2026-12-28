@@ -143,7 +143,7 @@ function formatResults(poll, sourceLabel) {
     lines.push(`-# ${totalLabel} · no answer breakdown available`);
   } else {
     const max = Math.max(...poll.answers.map(answer => answer.count), 1);
-    const barBlocks = 50;
+    const barBlocks = 34;
     for (const answer of poll.answers) {
       const percent = Math.round((answer.count / total) * 100);
       const filled = answer.count > 0 ? Math.max(1, Math.round((answer.count / max) * barBlocks)) : 0;

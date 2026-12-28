@@ -31,6 +31,8 @@ export function checkBotPermissions(botMember, channel) {
           "CreatePublicThreads",
           "SendMessagesInThreads",
           "ManageThreads",
+          // TOOOOOODO: Remove this once Fluxer has native atuomod
+          "ManageGuild",
         ]
   );
   return {

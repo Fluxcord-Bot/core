@@ -12,6 +12,7 @@ import { resolveFluxerClient } from "../FluxerClients.js";
 import { knownSuppressState, markSuppressWrite } from "../SuppressState.js";
 import { renderForTarget, FLUXER_MAX_ATTACHMENT_SIZE, DISCORD_MAX_ATTACHMENT_SIZE } from "./render.js";
 import { resolveDiscordReference, resolveFluxerReference } from "./references.js";
+import { checkDiscordAutoMod } from "../DiscordAutoMod.js";
 import { log } from "../Logger.js";
 
 function isDiscordUnknownMessageError(error) {
@@ -208,6 +209,16 @@ export async function handleEdit(umsg) {
                 );
               }
             } else {
+              // TOOOOOODO: Remove this once Fluxer has native atuomod
+              const automod = await checkDiscordAutoMod(umsg, targetEndpoint, render, umsg.ctx.discordClient);
+              if (automod.blocked) {
+                log(
+                  "BRIDGE",
+                  `Blocked edit of ${umsg.platform} message ${umsg.id} on Discord endpoint ${targetEndpoint.id} (AutoMod rule: ${automod.ruleName}, reason: ${automod.reason})`
+                );
+                return;
+              }
+
               const webhook = await getDiscordWebhook(umsg.ctx.discordClient, targetEndpoint);
               if (!webhook) return;
 

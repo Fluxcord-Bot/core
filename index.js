@@ -54,6 +54,7 @@ import {
   getFluxerClient,
   setupFluxerClients,
 } from "./utils/FluxerClients.js";
+import { invalidateGuildAutoModCache } from "./utils/DiscordAutoMod.js";
 
 const discordClient = new DiscordClient({
   rest: {
@@ -67,6 +68,7 @@ const discordClient = new DiscordClient({
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildMessageReactions,
     GatewayIntentBits.GuildMessageTyping,
+    GatewayIntentBits.AutoModerationConfiguration,
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction],
 });
@@ -114,6 +116,7 @@ async function destroyEndpointsByGuild(platform, guildId) {
 
 discordClient.on(DiscordEvents.GuildDelete, async guild => {
   if (!guild.available) return;
+  invalidateGuildAutoModCache(guild.id);
 
   try {
     await destroyEndpointsByGuild("discord", guild.id);
@@ -304,6 +307,14 @@ discordClient.on(DiscordEvents.ChannelPinsUpdate, async channel => {
     log("FLUXER", e);
   }
 });
+
+// TOOOOOODO: Remove this once Fluxer has native atuomod
+discordClient.on(DiscordEvents.AutoModerationRuleCreate, rule => invalidateGuildAutoModCache(rule.guild.id));
+discordClient.on(DiscordEvents.AutoModerationRuleUpdate, (_oldRule, newRule) =>
+  invalidateGuildAutoModCache(newRule.guild.id)
+);
+discordClient.on(DiscordEvents.AutoModerationRuleDelete, rule => invalidateGuildAutoModCache(rule.guild.id));
+discordClient.on(DiscordEvents.GuildRoleUpdate, (_oldRole, newRole) => invalidateGuildAutoModCache(newRole.guild.id));
 
 /**
  * @param {string} instanceId

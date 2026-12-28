@@ -17,7 +17,7 @@ import { cloudUploadAttachments } from "../CloudUpload.js";
 import { checkEmbedPerms, checkPingPerms } from "../CheckManageServerPerms.js";
 import { isBridgeToggleEnabled } from "../BridgeToggle.js";
 import { resolveNameIndicator, indicatorPrefix, withIndicator } from "../NameIndicator.js";
-import { getFluxerMediaBaseUrl } from "../GetFluxerUrls.js";
+import { getFluxerMediaBaseUrl, getFluxerMaxAttachmentSize, DEFAULT_FLUXER_MAX_BOT_ATTACHMENT_SIZE } from "../GetFluxerUrls.js";
 import { getFluxerInstanceConfig } from "../ConfigHandler.js";
 import { resolveFluxerClient } from "../FluxerClients.js";
 import { isDiscordSpoilerAttachment, toDiscordSpoilerFilename, SPOILER_ATTACHMENT_FLAG } from "../SpoilerAttachments.js";
@@ -27,8 +27,20 @@ import { buildPollCreate } from "./polls.js";
 import Config from "../ConfigHandler.js";
 import { log } from "../Logger.js";
 
-export const DISCORD_MAX_ATTACHMENT_SIZE = 24999900;
-export const FLUXER_MAX_ATTACHMENT_SIZE = 19999000;
+export const DISCORD_MAX_ATTACHMENT_SIZE = 20971520;
+export const FLUXER_MAX_ATTACHMENT_SIZE = DEFAULT_FLUXER_MAX_BOT_ATTACHMENT_SIZE;
+
+export async function getMaxAttachmentSize(targetPlatform, instanceId) {
+  if (targetPlatform === "discord") return DISCORD_MAX_ATTACHMENT_SIZE;
+  return await getFluxerMaxAttachmentSize(instanceId);
+}
+
+export function formatOverLimitLabel(maxBytes) {
+  const mib = maxBytes / (1024 * 1024);
+  if (Number.isInteger(mib)) return `over ${mib}mb`;
+  if (mib >= 1) return `over ${Number(mib.toFixed(1))}mb`;
+  return `over ${Math.max(1, Math.round(maxBytes / 1024))}kb`;
+}
 
 function sourceIsWebhook(umsg) {
   return Boolean(umsg.webhookId);
@@ -240,9 +252,13 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
   if (umsg.platform === "discord") {
     const interactingUser = umsg.raw?.interactionMetadata?.user;
     if (interactingUser) {
-      parts.push(
-        `${headerPrefix} ${indicatorPrefix("discord", nameIndicator)}@${interactingUser.tag} used \`/${umsg.raw?.interaction?.commandName}\`\n`
-      );
+      const commandName = umsg.raw?.interaction?.commandName;
+      const commandLabel = commandName
+        ? umsg.type === MessageType.ContextMenuCommand
+          ? `\`${commandName}\``
+          : `\`/${commandName}\``
+        : "a command";
+      parts.push(`${headerPrefix} ${indicatorPrefix("discord", nameIndicator)}@${interactingUser.tag} used ${commandLabel}\n`);
     }
     if (umsg.raw?.flags?.has?.(MessageFlags.IsComponentsV2)) parts.push("*Components V2 message*");
   }
@@ -260,8 +276,8 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
     parts.push(`*${indicatorPrefix(umsg.platform, nameIndicator)}@${sourceAuthorTag(umsg)} joined the bridged ${joinedWhat}*`);
   }
 
-  const maxAttachmentSize = targetPlatform === "discord" ? DISCORD_MAX_ATTACHMENT_SIZE : FLUXER_MAX_ATTACHMENT_SIZE;
-  const overLimitLabel = targetPlatform === "discord" ? "over 25mb" : "over 20mb";
+  const maxAttachmentSize = await getMaxAttachmentSize(targetPlatform, targetEndpoint.instanceId);
+  const overLimitLabel = formatOverLimitLabel(maxAttachmentSize);
 
   const okAttachments = umsg.attachments.filter(a => a.size <= maxAttachmentSize);
   const overAttachments = umsg.attachments.filter(a => a.size > maxAttachmentSize);
@@ -435,7 +451,7 @@ export async function renderForTarget(umsg, targetEndpoint, opts = {}) {
 }
 
 export async function renderPlain(umsg, targetEndpoint) {
-  const maxAttachmentSize = targetEndpoint.platform === "discord" ? DISCORD_MAX_ATTACHMENT_SIZE : FLUXER_MAX_ATTACHMENT_SIZE;
+  const maxAttachmentSize = await getMaxAttachmentSize(targetEndpoint.platform, targetEndpoint.instanceId);
   const files = umsg.attachments
     .filter(a => a.size <= maxAttachmentSize)
     .map(a =>

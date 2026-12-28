@@ -19,6 +19,11 @@ const command = {
       raw: true,
     });
 
+    if (endpoints.length === 0) {
+      await message.reply("No bridged channels found.");
+      return;
+    }
+
     const groupIds = [...new Set(endpoints.map(x => x.groupId))];
     const groups = await BridgeGroup.findAll({ where: { id: { [Op.in]: groupIds } }, raw: true });
     const typeById = new Map(groups.map(g => [g.id, g.bridgeType]));
