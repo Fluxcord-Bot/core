@@ -255,6 +255,26 @@ export async function channelIdsForGuild(guildId) {
 /**
  * @param {string} linkGroup
  */
+export async function attachChannelToGroup(groupId, spec) {
+  const group = await BridgeGroup.findByPk(groupId);
+  if (!group) return null;
+
+  const existing = await BridgeEndpoint.findOne({
+    where: {
+      groupId: group.id,
+      platform: spec.platform,
+      channelId: spec.channel.id,
+    },
+  });
+  if (existing) return existing;
+
+  const row = await buildEndpoint({
+    ...spec,
+    skipWebhook: spec.skipWebhook ?? !webhookNeededForTarget(spec.platform, group.bridgeType),
+  });
+  return BridgeEndpoint.create({ ...row, groupId: group.id });
+}
+
 export async function detachMessageGroup(linkGroup) {
   const rows = await MessageLink.findAll({ where: { linkGroup } });
   const messageIds = rows.map(r => r.messageId);

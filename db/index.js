@@ -137,6 +137,29 @@ BridgeGroup.init(
       allowNull: false,
       defaultValue: "both",
     },
+    joinCode: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      unique: true,
+    },
+    joinMode: {
+      type: DataTypes.ENUM("approval", "automatic"),
+      allowNull: false,
+      defaultValue: "approval",
+    },
+    joinOwnerChannelId: {
+      type: DataTypes.STRING,
+      allowNull: true,
+    },
+    joinOwnerPlatform: {
+      type: DataTypes.ENUM("discord", "fluxer"),
+      allowNull: true,
+    },
+    joinOwnerInstanceId: {
+      type: DataTypes.STRING,
+      allowNull: false,
+      defaultValue: "default",
+    },
   },
   { sequelize, modelName: "BridgeGroup" }
 );

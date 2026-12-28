@@ -27,6 +27,7 @@ export let BridgeMap = new ExpiryMap(120000);
  * }>}
  */
 export let PendingSetup = new ExpiryMap(300000);
+export let PendingJoinRequests = new ExpiryMap(86400000);
 
 /**
  * @returns {Promise<import('./CommandSchema.d.ts').CommandSchema[]>}
