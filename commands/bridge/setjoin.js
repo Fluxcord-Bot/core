@@ -94,7 +94,7 @@ const command = {
     });
 
     await message.reply(
-      `Join by code configured for this bridge group. Others can join with \`${Config.BotPrefix}join ${code}\`. ${joinMode === "approval" ? "You need to approve join requests when they try to join." : "Other channels can join automatically without approval."}`
+      `Join by code configured for this bridge group. Others can join with \`${Config.BotPrefix}join ${code}\`. ${mode === "approval" ? "You need to approve join requests when they try to join." : "Other channels can join automatically without approval."}`
     );
   },
 };
