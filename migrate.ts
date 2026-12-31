@@ -9,4 +9,8 @@ const umzug = new Umzug({
   logger: console,
 });
 
-await umzug.up();
+try {
+  await umzug.up();
+} finally {
+  await sequelize.close();
+}
