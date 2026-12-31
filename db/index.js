@@ -19,6 +19,12 @@ if (isPostgres) {
   sequelize = new Sequelize(Config.PostgresConnectionString, {
     dialect: "postgres",
     logging: msg => log("DB", msg),
+    pool: {
+      max: 20,
+      min: 2,
+      acquire: 30000,
+      idle: 10000,
+    },
   });
   await sequelize.query("SELECT 1;");
 } else {

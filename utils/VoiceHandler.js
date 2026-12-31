@@ -1115,12 +1115,16 @@ export async function setupVoiceHandling(discordClient, extraVoiceClients = []) 
         `User voice state guild=${guildId} user=${newState.member?.user?.id ?? oldState.member?.user?.id ?? "unknown"} joined=${joinedId ?? "null"} left=${leftId ?? "null"}`
       );
     }
-    if (joinedId && !sessions.has(joinedId) && (await findVoiceTargets(guildId, joinedId)).length > 0) {
-      log("VOICE", `Mapped Discord join detected for guild=${guildId} channel=${joinedId}`);
-      await sendJoinOp(guildId, joinedId);
-    }
-    if (leftId && leftId !== joinedId && sessions.has(leftId)) {
-      checkAndMaybeStop(leftId);
+    try {
+      if (joinedId && !sessions.has(joinedId) && (await findVoiceTargets(guildId, joinedId)).length > 0) {
+        log("VOICE", `Mapped Discord join detected for guild=${guildId} channel=${joinedId}`);
+        await sendJoinOp(guildId, joinedId);
+      }
+      if (leftId && leftId !== joinedId && sessions.has(leftId)) {
+        checkAndMaybeStop(leftId);
+      }
+    } catch (error) {
+      log("VOICE", `VoiceStateUpdate handler failed for guild=${guildId}:`, error);
     }
   });
 }

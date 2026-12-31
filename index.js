@@ -209,6 +209,7 @@ discordClient.on(DiscordEvents.ChannelUpdate, async (oldChannel, newChannel) => 
 });
 
 discordClient.on(DiscordEvents.TypingStart, async type => {
+  if (!Config.TypingIndicatorEnabled) return;
   if (type.user.id === discordClient.user?.id) return;
 
   try {
@@ -219,7 +220,7 @@ discordClient.on(DiscordEvents.TypingStart, async type => {
       "DEBUG",
       `DiscordTyping channel=${type.channel.id} user=${type.user.id} endpoints=${sourceEndpoints.length} enabled=${Config.TypingIndicatorEnabled}`
     );
-    if (!Config.TypingIndicatorEnabled || sourceEndpoints.length === 0) return;
+    if (sourceEndpoints.length === 0) return;
 
     for (const source of sourceEndpoints) {
       const toggle = await isBridgeToggleEnabled(source, "typingEnabled");
@@ -823,6 +824,13 @@ discordClient.on(DiscordEvents.ClientReady, async () => {
   discordReady = true;
   if (allFluxerInstancesReadyAtLeastOnce()) runOnBothReadyOnce();
 });
+
+for (const stream of [process.stdout, process.stderr]) {
+  stream?.on?.("error", error => {
+    if (error?.code === "EPIPE") return;
+    throw error;
+  });
+}
 
 process.on("uncaughtException", error => {
   log("META", "A uncaught exception occurred.", error);
